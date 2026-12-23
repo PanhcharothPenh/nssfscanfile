@@ -374,7 +374,7 @@ class AIThreatAnalyzer:
             "Reply with the single word only.\n\nMESSAGE:\n" + text[:1500]
         )
         try:
-            async with httpx.AsyncClient(timeout=8) as client:
+            async with httpx.AsyncClient(timeout=5) as client:
                 if self.gemini_key:
                     r = await client.post(
                         f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:generateContent",

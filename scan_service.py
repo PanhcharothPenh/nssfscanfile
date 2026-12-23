@@ -89,7 +89,13 @@ async def _expand_short_urls(urls: List[str]) -> Dict[str, str]:
     targets = [u for u in urls if (urlparse(u).hostname or "").lower() in SHORTENERS]
     if not targets:
         return {}
-    results = await asyncio.gather(*[resolve_short_url(u) for u in targets], return_exceptions=True)
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(*[resolve_short_url(u) for u in targets], return_exceptions=True),
+            timeout=3.5,
+        )
+    except asyncio.TimeoutError:
+        return {}
     expanded: Dict[str, str] = {}
     for src, dest in zip(targets, results):
         if isinstance(dest, str) and dest:
@@ -212,7 +218,7 @@ FILE_STEPS = {
         "🔍 ផ្ទៀងផ្ទាត់ប្រភពអ្នកផ្ញើ មុនពេលបើក។",
     ],
     "ANALYZING": [
-        "⏳ ឯកសារត្រូវបានបញ្ជូនទៅ VirusTotal ហើយ។ សូមផ្ញើម្តងទៀតក្រោយមួយនាទី។",
+        "⏳ ចុចប៊ូតុង «🔄 ពិនិត្យឯកសារម្តងទៀត» ខាងក្រោម ក្រោយប្រហែល ៣០ វិនាទី។",
     ],
 }
 
@@ -318,6 +324,10 @@ def format_file_report(filename: str, vt_result: Dict[str, Any]) -> str:
             parts.append(
                 "ℹ️ VirusTotal មិនធ្លាប់ឃើញឯកសារនេះទេ។ នេះ <b>មិនមែន</b>មានន័យថាវាសុវត្ថិភាពទេ "
                 "(អាចជាឯកសារថ្មី ឬត្រូវបានកែប្រែ)។"
+            )
+        elif status == "ANALYZING":
+            parts.append(
+                "ℹ️ ឯកសារនេះទើបត្រូវបានបញ្ជូនទៅ VirusTotal ដើម្បីវិភាគ (មិនទាន់ចប់នៅឡើយ)។"
             )
         elif vt_result.get("message"):
             parts.append(f"ℹ️ {_e(vt_result['message'])}")

@@ -162,7 +162,7 @@ class VirusTotalScanner:
         api_key: Optional[str] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         poll_seconds: float = VT_POLL_SECONDS,
-        poll_interval: float = 15.0,
+        poll_interval: float = 4.0,
         rate_limiter: Optional[RateLimiter] = None,
     ):
         self.api_key = VIRUSTOTAL_API_KEY if api_key is None else api_key
@@ -221,7 +221,7 @@ class VirusTotalScanner:
         """Wait (bounded) for an analysis to complete. Returns stats or None."""
         waited = 0.0
         if self.poll_seconds >= 1.0:
-            initial = min(3.0, self.poll_interval)
+            initial = min(2.0, self.poll_interval)
             await asyncio.sleep(initial)
             waited += initial
         while waited <= self.poll_seconds:
@@ -444,7 +444,7 @@ async def _host_is_public(host: str, check_dns: bool = True) -> bool:
 async def resolve_short_url(
     url: str,
     max_hops: int = 4,
-    timeout: float = 3.0,
+    timeout: float = 2.0,
     transport: Optional[httpx.AsyncBaseTransport] = None,
 ) -> Optional[str]:
     """Safely follow HTTP redirects for a shortened URL (SSRF-protected).
