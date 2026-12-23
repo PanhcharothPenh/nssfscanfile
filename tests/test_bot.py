@@ -249,3 +249,52 @@ def test_callback_url_recheck_works_statelessly_from_message_text(monkeypatch):
     query.edit_message_text = AsyncMock()
     asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), MagicMock()))
     assert "🔴" in query.edit_message_text.await_args.args[0]
+
+
+def test_admin_broadcast_command_and_delivery(monkeypatch, tmp_path):
+    from telegram.error import Forbidden
+    import importlib
+
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "bc.db"))
+    import config, database
+    importlib.reload(config)
+    importlib.reload(database)
+    importlib.reload(bot)
+
+    monkeypatch.setattr(bot, "alog_scan_event", AsyncMock())
+    database.upsert_subscriber(101, "private", "User1")
+    database.upsert_subscriber(102, "private", "BlockedUser")
+    database.upsert_subscriber(-100999, "supergroup", "Group1")
+
+    # Non-admin rejected
+    monkeypatch.setattr(bot, "ADMIN_TELEGRAM_IDS", {1})
+    upd_u, msg_u = make_update("/broadcast hello", user_id=2)
+    asyncio.run(bot.broadcast_command(upd_u, SimpleNamespace(args=["hello"])))
+    assert "⛔" in msg_u.reply_text.await_args.args[0]
+
+    # Admin gets preview with confirmation buttons
+    upd_a, msg_a = make_update("/broadcast Beware of fake ABA links", user_id=1)
+    asyncio.run(bot.broadcast_command(upd_a, SimpleNamespace(args=["Beware", "of", "fake", "ABA", "links"])))
+    markup = msg_a.reply_text.await_args.kwargs["reply_markup"]
+    cb_all = markup.inline_keyboard[0][0].callback_data
+    assert cb_all.startswith("bc:all:")
+
+    # Confirm sends to all, deactivates Forbidden user
+    async def fake_send_message(chat_id, **kw):
+        if chat_id == 102:
+            raise Forbidden("bot was blocked by the user")
+
+    ctx = MagicMock()
+    ctx.bot.send_message = AsyncMock(side_effect=fake_send_message)
+    query = MagicMock()
+    query.data = cb_all
+    query.from_user = SimpleNamespace(id=1, first_name="Admin", last_name="", username="adm")
+    query.message = SimpleNamespace(chat=SimpleNamespace(id=1, type="private"))
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), ctx))
+    summary = query.edit_message_text.await_args.args[0]
+    assert "ផ្ញើជោគជ័យ៖ <b>2</b>" in summary and "Block Bot៖ 1" in summary
+    remaining = {s["chat_id"] for s in database.get_active_subscribers()}
+    assert "102" not in remaining and "101" in remaining and "-100999" in remaining

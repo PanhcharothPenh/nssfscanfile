@@ -1,4 +1,5 @@
 """NSSF Security Scan - Telegram bot (handlers shared by polling and webhook modes)."""
+import asyncio
 import base64
 import html
 import inspect
@@ -10,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatAction, ParseMode
+from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -30,11 +32,14 @@ from config import (
     USER_RATE_LIMIT_PER_MIN,
 )
 from database import (
+    adeactivate_subscriber,
+    aget_active_subscribers,
     aget_group_settings,
     aget_soc_stats,
     alog_scan_event,
     apurge_old_scans,
     aset_group_settings,
+    aupsert_subscriber,
 )
 from scan_service import (
     FOOTER,
@@ -56,6 +61,7 @@ ai_analyzer = AIThreatAnalyzer()
 vt_scanner = VirusTotalScanner()
 rate_limiter = UserRateLimiter(USER_RATE_LIMIT_PER_MIN)
 _pending_url_rechecks = TTLCache(ttl=3600, max_items=500)
+_pending_broadcasts = TTLCache(ttl=900, max_items=100)
 
 HTML = ParseMode.HTML
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -273,8 +279,17 @@ async def _too_fast(update: Update) -> bool:
     return True
 
 
+async def _track_subscriber(msg: Optional[Message]) -> None:
+    if not msg or not isinstance(getattr(msg, "chat_id", None), int):
+        return
+    chat = getattr(msg, "chat", None)
+    ctype = getattr(chat, "type", "private") or "private"
+    await aupsert_subscriber(msg.chat_id, ctype, _user_name(msg))
+
+
 # --- commands ------------------------------------------------------------------
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _track_subscriber(update.message)
     for name in ("welcome_banner.jpg", "profile_photo.jpg"):
         path = os.path.join(BASE_DIR, "static", "images", name)
         if os.path.exists(path):
@@ -354,6 +369,107 @@ async def protect_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     settings = await aget_group_settings(msg.chat_id)
     auto_del = settings["auto_delete"]
     await msg.reply_text(_protect_text(auto_del), parse_mode=HTML, reply_markup=_protect_markup(auto_del))
+
+
+def _format_broadcast_message(message_text: str) -> str:
+    body = html.escape(message_text.strip())
+    full = f"📢 <b>សេចក្តីជូនដំណឹងពីអ្នកគ្រប់គ្រង</b>\n\n{body}\n\n---\n{FOOTER}"
+    return full if len(full) <= 4000 else full[:3980] + "\n…(truncated)"
+
+
+async def broadcast_to_subscribers(
+    tg_bot, message_text: str, audience: str = "all"
+) -> Dict[str, int]:
+    """Send an admin announcement to active bot subscribers/groups."""
+    subs = await aget_active_subscribers()
+    if audience == "private":
+        targets = [s for s in subs if s.get("chat_type") == "private"]
+    elif audience == "groups":
+        targets = [s for s in subs if s.get("chat_type") in GROUP_TYPES]
+    else:
+        targets = subs
+
+    rendered = _format_broadcast_message(message_text)
+    sent = 0
+    blocked = 0
+    failed = 0
+    sem = asyncio.Semaphore(10)
+
+    async def _send_one(sub: Dict[str, str]):
+        nonlocal sent, blocked, failed
+        cid_raw = sub["chat_id"]
+        cid: Any = int(cid_raw) if cid_raw.lstrip("-").isdigit() else cid_raw
+        async with sem:
+            for attempt in range(2):
+                try:
+                    await tg_bot.send_message(
+                        chat_id=cid, text=rendered, parse_mode=HTML, disable_web_page_preview=True,
+                    )
+                    sent += 1
+                    break
+                except RetryAfter as e:
+                    if attempt == 0:
+                        await asyncio.sleep(min(float(getattr(e, "retry_after", 1)), 5.0))
+                        continue
+                    failed += 1
+                except Forbidden:
+                    blocked += 1
+                    await adeactivate_subscriber(cid_raw)
+                    break
+                except (TelegramError, Exception) as e:
+                    logger.warning("Broadcast to %s failed: %s", cid_raw, e)
+                    failed += 1
+                    break
+            await asyncio.sleep(0.04)
+
+    if targets:
+        await asyncio.gather(*[_send_one(s) for s in targets])
+    return {"total": len(targets), "sent": sent, "blocked": blocked, "failed": failed}
+
+
+async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/broadcast <message> - restricted to ADMIN_TELEGRAM_IDS."""
+    msg = update.message
+    user_id = update.effective_user.id if update.effective_user else 0
+    if not ADMIN_TELEGRAM_IDS or user_id not in ADMIN_TELEGRAM_IDS:
+        await msg.reply_text("⛔ ពាក្យបញ្ជានេះសម្រាប់អ្នកគ្រប់គ្រង (ADMIN_TELEGRAM_IDS) ប៉ុណ្ណោះ។")
+        return
+
+    text = " ".join(context.args or []).strip()
+    if not text:
+        reply = _real_reply_message(msg)
+        if reply:
+            text = (getattr(reply, "text", None) or getattr(reply, "caption", None) or "").strip()
+    if not text:
+        await msg.reply_text(
+            "📢 <b>របៀបផ្ញើសេចក្តីជូនដំណឹង៖</b>\n"
+            "វាយ <code>/broadcast សាររបស់អ្នក</code> ឬ Reply <code>/broadcast</code> លើសារដែលចង់ផ្ញើ។",
+            parse_mode=HTML,
+        )
+        return
+
+    subs = await aget_active_subscribers()
+    priv_cnt = sum(1 for s in subs if s.get("chat_type") == "private")
+    grp_cnt = sum(1 for s in subs if s.get("chat_type") in GROUP_TYPES)
+    tok = secrets.token_urlsafe(7)
+    _pending_broadcasts.set(tok, {"text": text, "admin_id": user_id})
+
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"✅ ផ្ញើទាំងអស់ ({len(subs)})", callback_data=f"bc:all:{tok}")],
+        [
+            InlineKeyboardButton(f"👤 អ្នកប្រើផ្ទាល់ ({priv_cnt})", callback_data=f"bc:private:{tok}"),
+            InlineKeyboardButton(f"👥 តែ Group ({grp_cnt})", callback_data=f"bc:groups:{tok}"),
+        ],
+        [InlineKeyboardButton("❌ បោះបង់", callback_data=f"bc:cancel:{tok}")],
+    ])
+    preview = html.escape(text[:600]) + ("…" if len(text) > 600 else "")
+    await msg.reply_text(
+        "📢 <b>ត្រួតពិនិត្យសារមុនផ្ញើ (Broadcast Preview)</b>\n\n"
+        f"{preview}\n\n"
+        f"👥 អ្នកទទួលសកម្មសរុប៖ <b>{len(subs)}</b> (ផ្ទាល់ {priv_cnt} · Group {grp_cnt})",
+        parse_mode=HTML,
+        reply_markup=markup,
+    )
 
 
 # --- scanning handlers -----------------------------------------------------------
@@ -459,6 +575,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg or not getattr(msg, "photo", None):
         return
+    await _track_subscriber(msg)
     if msg.chat.type in GROUP_TYPES:
         return
     if await _too_fast(update):
@@ -471,6 +588,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg:
         return
+    await _track_subscriber(msg)
     raw = msg.text or msg.caption or ""
     is_command = raw.lower().startswith("/scan")
     text = _strip_command(raw) if is_command else raw
@@ -619,6 +737,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg or not msg.document:
         return
+    await _track_subscriber(msg)
     if await _too_fast(update):
         return
     await _scan_document_message(
@@ -744,6 +863,48 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
 
+    if data.startswith("bc:"):
+        if not ADMIN_TELEGRAM_IDS or user_id not in ADMIN_TELEGRAM_IDS:
+            await query.answer("⛔ សម្រាប់ Admin ប៉ុណ្ណោះ។", show_alert=True)
+            return
+        parts = data.split(":", 2)
+        audience = parts[1] if len(parts) > 1 else "cancel"
+        tok = parts[2] if len(parts) > 2 else ""
+        if audience == "cancel":
+            _pending_broadcasts._data.pop(tok, None)
+            await query.answer("បានបោះបង់។")
+            try:
+                await query.edit_message_text("❌ ការផ្ញើសេចក្តីជូនដំណឹងត្រូវបានបោះបង់។")
+            except Exception:
+                pass
+            return
+        draft = _pending_broadcasts.get(tok)
+        if not draft:
+            await query.answer("សារព្រាងផុតកំណត់ហើយ សូមប្រើ /broadcast ម្តងទៀត។", show_alert=True)
+            return
+        _pending_broadcasts._data.pop(tok, None)
+        await query.answer("📢 កំពុងផ្ញើសេចក្តីជូនដំណឹង…")
+        stats = await broadcast_to_subscribers(context.bot, draft["text"], audience=audience)
+        await alog_scan_event(
+            chat_id=chat_id, chat_type=chat.type if chat else "private",
+            sender_id=user_id, scan_type="BROADCAST",
+            input_summary=f"[Broadcast:{audience}] {draft['text'][:160]}",
+            risk_level="SAFE", risk_score=0, threat_details=stats,
+            user_name=getattr(query.from_user, "username", "") or str(user_id),
+        )
+        try:
+            await query.edit_message_text(
+                "✅ <b>ផ្ញើសេចក្តីជូនដំណឹងរួចរាល់</b>\n\n"
+                f"• គោលដៅ៖ {stats['total']}\n"
+                f"• ផ្ញើជោគជ័យ៖ <b>{stats['sent']}</b>\n"
+                f"• បាន Block Bot៖ {stats['blocked']}\n"
+                f"• បរាជ័យផ្សេងទៀត៖ {stats['failed']}",
+                parse_mode=HTML,
+            )
+        except Exception:
+            pass
+        return
+
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Unhandled error while processing update: %s", context.error, exc_info=context.error)
@@ -780,6 +941,7 @@ def register_handlers(app: Application) -> Application:
     app.add_handler(CommandHandler("privacy", privacy_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("protect", protect_command))
+    app.add_handler(CommandHandler("broadcast", broadcast_command))
     app.add_handler(CommandHandler("report", report_command))
     app.add_handler(CommandHandler("scan", handle_message))
     app.add_handler(CommandHandler("hash", hash_command))

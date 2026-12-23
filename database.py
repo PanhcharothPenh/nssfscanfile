@@ -82,6 +82,17 @@ def init_db() -> None:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bot_subscribers (
+                    chat_id TEXT PRIMARY KEY,
+                    chat_type TEXT DEFAULT 'private',
+                    user_name TEXT DEFAULT '',
+                    active INTEGER DEFAULT 1,
+                    last_seen DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
             conn.commit()
             conn.close()
             _initialized = True
@@ -357,6 +368,115 @@ async def aget_group_settings(chat_id) -> Dict[str, Any]:
 
 async def aset_group_settings(chat_id, auto_delete: bool) -> Dict[str, Any]:
     return await asyncio.to_thread(set_group_settings, chat_id, auto_delete)
+
+
+def upsert_subscriber(chat_id, chat_type: str = "private", user_name: str = "", active: bool = True) -> None:
+    cid = str(chat_id)
+    if not cid or cid == "WEB_SIMULATOR":
+        return
+    ctype = chat_type or "private"
+    uname = (user_name or "")[:120]
+    if supabase_client:
+        try:
+            supabase_client.table("bot_subscribers").upsert(
+                {"chat_id": cid, "chat_type": ctype, "user_name": uname, "active": bool(active)}
+            ).execute()
+            return
+        except Exception as e:
+            logger.debug("Supabase bot_subscribers upsert fallback to SQLite: %s", e)
+    try:
+        init_db()
+        conn = _connect()
+        conn.execute(
+            """
+            INSERT INTO bot_subscribers (chat_id, chat_type, user_name, active, last_seen)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                chat_type = excluded.chat_type,
+                user_name = CASE WHEN excluded.user_name != '' THEN excluded.user_name ELSE bot_subscribers.user_name END,
+                active = excluded.active,
+                last_seen = CURRENT_TIMESTAMP
+            """,
+            (cid, ctype, uname, int(bool(active))),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.warning("SQLite upsert_subscriber error: %s", e)
+
+
+def deactivate_subscriber(chat_id) -> None:
+    cid = str(chat_id)
+    if supabase_client:
+        try:
+            supabase_client.table("bot_subscribers").update({"active": False}).eq("chat_id", cid).execute()
+            return
+        except Exception as e:
+            logger.debug("Supabase deactivate_subscriber fallback to SQLite: %s", e)
+    try:
+        init_db()
+        conn = _connect()
+        conn.execute("UPDATE bot_subscribers SET active = 0 WHERE chat_id = ?", (cid,))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.warning("SQLite deactivate_subscriber error: %s", e)
+
+
+def get_active_subscribers() -> List[Dict[str, str]]:
+    """Return all reachable Telegram chats (from bot_subscribers unioned with scan_logs)."""
+    subs: Dict[str, Dict[str, str]] = {}
+    inactive: set = set()
+
+    if supabase_client:
+        try:
+            resp = supabase_client.table("bot_subscribers").select("chat_id,chat_type,active").execute()
+            for r in resp.data or []:
+                cid = str(r.get("chat_id", ""))
+                if not cid:
+                    continue
+                if r.get("active", True):
+                    subs[cid] = {"chat_id": cid, "chat_type": r.get("chat_type") or "private"}
+                else:
+                    inactive.add(cid)
+        except Exception as e:
+            logger.debug("Supabase bot_subscribers select fallback to SQLite: %s", e)
+
+    try:
+        init_db()
+        conn = _connect()
+        rows = conn.execute("SELECT chat_id, chat_type, active FROM bot_subscribers").fetchall()
+        conn.close()
+        for r in rows:
+            cid = str(r["chat_id"])
+            if r["active"]:
+                subs.setdefault(cid, {"chat_id": cid, "chat_type": r["chat_type"] or "private"})
+            else:
+                inactive.add(cid)
+    except Exception as e:
+        logger.warning("SQLite get_active_subscribers error: %s", e)
+
+    # Also include existing Telegram chats from recent scan_logs that haven't blocked the bot.
+    for r in get_recent_scans(1000):
+        cid = str(r.get("chat_id") or "")
+        ctype = r.get("chat_type") or "private"
+        if not cid or cid == "WEB_SIMULATOR" or ctype == "web" or cid in inactive:
+            continue
+        subs.setdefault(cid, {"chat_id": cid, "chat_type": ctype})
+
+    return list(subs.values())
+
+
+async def aupsert_subscriber(chat_id, chat_type: str = "private", user_name: str = "", active: bool = True) -> None:
+    await asyncio.to_thread(upsert_subscriber, chat_id, chat_type, user_name, active)
+
+
+async def adeactivate_subscriber(chat_id) -> None:
+    await asyncio.to_thread(deactivate_subscriber, chat_id)
+
+
+async def aget_active_subscribers() -> List[Dict[str, str]]:
+    return await asyncio.to_thread(get_active_subscribers)
 
 
 try:

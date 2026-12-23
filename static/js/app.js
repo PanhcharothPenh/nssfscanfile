@@ -2,32 +2,61 @@ document.addEventListener("DOMContentLoaded", () => {
     fetchStats();
     fetchLogs();
     fetchUsers();
+    fetchSubscribers();
 });
 
-// All /api/* routes (except the Telegram webhook) require the ADMIN_TOKEN.
-// It is kept in sessionStorage only (cleared when the tab closes).
 async function apiFetch(url, options = {}) {
-    const send = () => fetch(url, {
-        ...options,
-        headers: { ...(options.headers || {}), Authorization: "Bearer " + (sessionStorage.getItem("adminToken") || "") }
-    });
-    let res = await send();
-    if (res.status === 401) {
-        const token = prompt("បញ្ចូល Admin Token ដើម្បីចូលប្រើ Dashboard:");
-        if (!token) throw new Error("Unauthorized");
-        sessionStorage.setItem("adminToken", token.trim());
-        res = await send();
-        if (res.status === 401) {
-            sessionStorage.removeItem("adminToken");
-            throw new Error("Admin Token មិនត្រឹមត្រូវ");
-        }
-    }
+    const res = await fetch(url, options);
     if (!res.ok) {
         let detail = res.statusText;
         try { detail = (await res.json()).detail || detail; } catch (_) {}
         throw new Error(detail);
     }
     return res;
+}
+
+async function fetchSubscribers() {
+    const badge = document.getElementById("subscriber-count-badge");
+    if (!badge) return;
+    try {
+        const res = await apiFetch("/api/subscribers");
+        const data = await res.json();
+        badge.innerText = `អ្នកទទួលសកម្ម៖ ${data.total || 0} (ផ្ទាល់ ${data.private_count || 0} · Group ${data.group_count || 0})`;
+    } catch (e) {
+        badge.innerText = "អ្នកទទួលសកម្ម៖ -";
+    }
+}
+
+async function sendBroadcast() {
+    const input = document.getElementById("broadcast-text");
+    const audienceEl = document.getElementById("broadcast-audience");
+    const statusEl = document.getElementById("broadcast-status");
+    const message = (input ? input.value : "").trim();
+    const audience = audienceEl ? audienceEl.value : "all";
+
+    if (!message) {
+        alert("សូមបញ្ចូលខ្លឹមសារជូនដំណឹងជាមុនសិន!");
+        return;
+    }
+    if (!confirm("តើអ្នកប្រាកដថាចង់ផ្ញើសេចក្តីជូនដំណឹងនេះទៅកាន់អ្នកប្រើ Telegram Bot ឬ?")) {
+        return;
+    }
+
+    statusEl.innerHTML = '<span style="color: var(--accent-blue);"><i class="fa-solid fa-spinner fa-spin"></i> កំពុងផ្ញើសេចក្តីជូនដំណឹង...</span>';
+    try {
+        const res = await apiFetch("/api/broadcast", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message, audience })
+        });
+        const data = await res.json();
+        statusEl.innerHTML = `<span style="color: var(--safe-green);">✅ ផ្ញើរួចរាល់៖ ជោគជ័យ ${data.sent}/${data.total} (Block: ${data.blocked}, បរាជ័យ: ${data.failed})</span>`;
+        if (input) input.value = "";
+        fetchSubscribers();
+        fetchLogs();
+    } catch (e) {
+        statusEl.innerHTML = `<span style="color: var(--danger-red);">❌ បរាជ័យក្នុងការផ្ញើ៖ ${escapeHtml(e.message)}</span>`;
+    }
 }
 
 const presets = {
@@ -213,12 +242,23 @@ function renderReport(data) {
         `;
     }
 
+    let resolvedHtml = "";
+    if (ai.resolved_urls && Object.keys(ai.resolved_urls).length > 0) {
+        resolvedHtml = `
+            <div style="margin-top: 0.75rem; background: rgba(0,0,0,0.2); padding: 0.75rem; border-radius: 8px; font-size: 0.85rem;">
+                <strong style="color: var(--accent-purple);">🔀 តំណភ្ជាប់បង្រួម (Expanded URLs):</strong>
+                ${Object.entries(ai.resolved_urls).map(([s, d]) => `<div style="margin-top:0.25rem;"><code>${escapeHtml(s)}</code> ➔ <code>${escapeHtml(d)}</code></div>`).join("")}
+            </div>
+        `;
+    }
+
     container.innerHTML = `
         <div>
             <div class="result-badge ${data.highest_risk}">${escapeHtml(ai.risk_badge).replace(/\*\*/g, "")} (Score: ${ai.risk_score}/100)</div>
             <h4 style="margin-bottom: 0.5rem;">${escapeHtml(ai.category)}</h4>
             <p style="font-size: 0.95rem; line-height: 1.5; color: #e5e7eb;">${escapeHtml(ai.summary_kh)}</p>
             ${factorsHtml}
+            ${resolvedHtml}
             ${vtHtml}
             ${actionsHtml}
             <div style="margin-top: 1rem; padding: 0.75rem; background: rgba(0, 242, 254, 0.05); border-left: 3px solid var(--accent-blue); font-size: 0.85rem;">

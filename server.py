@@ -2,13 +2,13 @@
 
 Security model
   * /api/webhook   -> only Telegram (verified with X-Telegram-Bot-Api-Secret-Token)
-  * every other /api/* route requires the ADMIN_TOKEN (Bearer or X-Admin-Token)
-  * uploads are size-limited and web scans are rate-limited per IP
+  * dashboard & simulator routes are open on the web (no ADMIN_TOKEN prompt)
+  * uploads are size-limited and web scans / broadcasts are rate-limited per IP
 """
 import hmac
 import logging
 import os
-from typing import Optional
+from typing import Literal, Optional
 
 import uvicorn
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
@@ -18,7 +18,6 @@ from pydantic import BaseModel, Field
 
 from ai_analyzer import AIThreatAnalyzer
 from config import (
-    ADMIN_TOKEN,
     DANGEROUS_EXTENSIONS,
     HOST,
     MAX_UPLOAD_BYTES,
@@ -28,7 +27,13 @@ from config import (
     USER_RATE_LIMIT_PER_MIN,
     WEBHOOK_SECRET,
 )
-from database import aget_recent_scans, aget_soc_stats, aget_user_analytics, alog_scan_event
+from database import (
+    aget_active_subscribers,
+    aget_recent_scans,
+    aget_soc_stats,
+    aget_user_analytics,
+    alog_scan_event,
+)
 from scan_service import SCORES, UserRateLimiter, pick_worst_vt_report, scan_text
 from vt_scanner import VirusTotalScanner
 
@@ -46,6 +51,7 @@ if os.path.isdir(static_dir):
 ai_analyzer = AIThreatAnalyzer()
 vt_scanner = VirusTotalScanner()
 web_rate_limiter = UserRateLimiter(USER_RATE_LIMIT_PER_MIN)
+broadcast_rate_limiter = UserRateLimiter(2)
 
 
 # --- security helpers ----------------------------------------------------------
@@ -56,20 +62,14 @@ def get_client_ip(request: Request) -> str:
     return request.client.host if request.client else "127.0.0.1"
 
 
-def require_admin(request: Request) -> None:
-    if not ADMIN_TOKEN:
-        raise HTTPException(status_code=503, detail="ADMIN_TOKEN is not configured on the server")
-    supplied = request.headers.get("x-admin-token", "")
-    auth = request.headers.get("authorization", "")
-    if auth.lower().startswith("bearer "):
-        supplied = auth[7:].strip()
-    if not supplied or not hmac.compare_digest(supplied.encode(), ADMIN_TOKEN.encode()):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-
 def limit_web_scans(request: Request) -> None:
     if not web_rate_limiter.allow(get_client_ip(request)):
         raise HTTPException(status_code=429, detail="Too many scans, slow down")
+
+
+def limit_broadcasts(request: Request) -> None:
+    if not broadcast_rate_limiter.allow(get_client_ip(request)):
+        raise HTTPException(status_code=429, detail="Too many broadcasts, please wait a minute")
 
 
 # --- Telegram webhook app (lazy, for serverless) ---------------------------------
@@ -103,20 +103,57 @@ async def healthz():
     return {"status": "ok"}
 
 
-# --- admin API ---------------------------------------------------------------------
-@app.get("/api/stats", dependencies=[Depends(require_admin)])
+# --- dashboard & scan API -------------------------------------------------------
+@app.get("/api/stats")
 async def api_stats():
     return await aget_soc_stats()
 
 
-@app.get("/api/scans", dependencies=[Depends(require_admin)])
+@app.get("/api/scans")
 async def api_scans(limit: int = 50):
     return await aget_recent_scans(limit=max(1, min(limit, 200)))
 
 
-@app.get("/api/users", dependencies=[Depends(require_admin)])
+@app.get("/api/users")
 async def api_users():
     return await aget_user_analytics()
+
+
+@app.get("/api/subscribers")
+async def api_subscribers():
+    subs = await aget_active_subscribers()
+    priv = sum(1 for s in subs if s.get("chat_type") == "private")
+    groups = sum(1 for s in subs if s.get("chat_type") in ("group", "supergroup"))
+    return {"total": len(subs), "private_count": priv, "group_count": groups}
+
+
+class BroadcastRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=3500)
+    audience: Literal["all", "private", "groups"] = "all"
+
+
+@app.post("/api/broadcast", dependencies=[Depends(limit_broadcasts)])
+async def api_broadcast(payload: BroadcastRequest, request: Request):
+    global _telegram_ready
+    text = payload.message.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Broadcast message cannot be empty")
+    tg_app = get_telegram_app()
+    if not tg_app:
+        raise HTTPException(status_code=503, detail="TELEGRAM_BOT_TOKEN is not configured")
+    import bot
+
+    if not _telegram_ready:
+        await tg_app.initialize()
+        _telegram_ready = True
+    stats = await bot.broadcast_to_subscribers(tg_app.bot, text, audience=payload.audience)
+    await alog_scan_event(
+        chat_id="WEB_BROADCAST", chat_type="web", sender_id="web_admin", scan_type="BROADCAST",
+        input_summary=f"[Web Broadcast:{payload.audience}] {text[:160]}",
+        risk_level="SAFE", risk_score=0, threat_details=stats,
+        user_name="Web Admin", ip_address=get_client_ip(request),
+    )
+    return {"status": "success", **stats}
 
 
 class ScanTextRequest(BaseModel):
@@ -124,7 +161,7 @@ class ScanTextRequest(BaseModel):
     chat_type: Optional[str] = "web_simulator"
 
 
-@app.post("/api/scan/text", dependencies=[Depends(require_admin), Depends(limit_web_scans)])
+@app.post("/api/scan/text", dependencies=[Depends(limit_web_scans)])
 async def api_scan_text(payload: ScanTextRequest, request: Request):
     text = payload.text.strip()
     if not text:
@@ -141,7 +178,7 @@ async def api_scan_text(payload: ScanTextRequest, request: Request):
     return {"status": "success", "highest_risk": level, "ai_report": ai_report, "vt_reports": vt_reports}
 
 
-@app.post("/api/scan/file", dependencies=[Depends(require_admin), Depends(limit_web_scans)])
+@app.post("/api/scan/file", dependencies=[Depends(limit_web_scans)])
 async def api_scan_file(request: Request, file: UploadFile = File(...)):
     filename = os.path.basename(file.filename or "upload")
     ext = os.path.splitext(filename)[1].lower()
@@ -193,7 +230,7 @@ async def telegram_webhook(request: Request):
     return JSONResponse({"status": "ok"}, status_code=200)
 
 
-@app.post("/api/set_webhook", dependencies=[Depends(require_admin)])
+@app.post("/api/set_webhook")
 async def api_set_webhook(url: Optional[str] = None):
     """Register the webhook with Telegram (uses WEBHOOK_SECRET as secret_token)."""
     if not WEBHOOK_SECRET:

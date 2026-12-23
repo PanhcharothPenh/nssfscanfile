@@ -123,6 +123,35 @@
             </div>
         </div>
 
+        <!-- Admin Broadcast Notification Card -->
+        <div class="card" style="margin-bottom: 2rem;">
+            <div class="card-title" style="justify-content: space-between; flex-wrap: wrap; gap: 0.5rem;">
+                <div style="display: flex; align-items: center; gap: 0.75rem;">
+                    <i class="fa-solid fa-bullhorn" style="color: var(--accent-blue);"></i>
+                    <span>ផ្ញើសេចក្តីជូនដំណឹងទៅអ្នកប្រើ Bot ទាំងអស់ (Admin Broadcast)</span>
+                </div>
+                <span class="chip" id="subscriber-count-badge">អ្នកទទួលសកម្ម៖ ...</span>
+            </div>
+
+            <div class="form-group">
+                <label>ខ្លឹមសារជូនដំណឹង (Broadcast Message):</label>
+                <textarea id="broadcast-text" rows="3" placeholder="ឧទាហរណ៍៖ សេចក្តីជូនដំណឹងសុវត្ថិភាព! សូមប្រុងប្រយ័ត្នចំពោះតំណភ្ជាប់ក្លែងបន្លំដែលសុំលេខកូដ OTP..."></textarea>
+            </div>
+
+            <div style="display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center;">
+                <select id="broadcast-audience" style="padding: 0.7rem 1rem; border-radius: 10px; background: rgba(15, 23, 42, 0.7); color: #fff; border: 1px solid var(--border-color);">
+                    <option value="all">អ្នកប្រើទាំងអស់ និង Group (All)</option>
+                    <option value="private">តែអ្នកប្រើផ្ទាល់ (Private Chats)</option>
+                    <option value="groups">តែ Group Chats</option>
+                </select>
+                <button class="btn btn-primary" onclick="sendBroadcast()">
+                    <i class="fa-solid fa-paper-plane"></i>
+                    <span>ផ្ញើជូនដំណឹង (Send Broadcast)</span>
+                </button>
+            </div>
+            <div id="broadcast-status" style="margin-top: 0.75rem; font-size: 0.9rem;"></div>
+        </div>
+
         <!-- User Telemetry & IP Tracking Table -->
         <div class="card" style="margin-bottom: 2rem;">
             <div class="card-title">
