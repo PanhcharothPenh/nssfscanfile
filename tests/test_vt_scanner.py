@@ -176,3 +176,26 @@ def test_resolve_short_url_follows_redirect_and_blocks_private_ips():
     blocked = run(resolve_short_url("https://bit.ly/evil", transport=httpx.MockTransport(ssrf_handler)))
     assert blocked is None
     assert run(resolve_short_url("http://169.254.169.254/latest/meta-data")) is None
+
+
+def test_file_scan_extracts_threat_label_and_top_engines():
+    body = {
+        "data": {
+            "attributes": {
+                "last_analysis_stats": {"malicious": 18, "suspicious": 0, "harmless": 40, "undetected": 7},
+                "meaningful_name": "ABA Tower II 017 .rar",
+                "type_description": "RAR archive",
+                "popular_threat_classification": {"suggested_threat_label": "trojan.stealer/lumma"},
+                "last_analysis_results": {
+                    "Microsoft": {"category": "malicious", "result": "Trojan:Win32/Lumma"},
+                    "Kaspersky": {"category": "malicious", "result": "Trojan-PSW.Win32.Lumma"},
+                    "Avast": {"category": "undetected", "result": None},
+                },
+            }
+        }
+    }
+    s = make_scanner(lambda req: httpx.Response(200, json=body))
+    r = run(s.scan_file_hash(b"evil", "ABA Tower II 017 .rar"))
+    assert r["threat_label"] == "trojan.stealer/lumma"
+    assert "Microsoft: Trojan:Win32/Lumma" in r["top_detections"]
+    assert "Kaspersky: Trojan-PSW.Win32.Lumma" in r["top_detections"]

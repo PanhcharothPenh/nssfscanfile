@@ -235,6 +235,10 @@ def _file_reply_markup(
 ) -> Optional[InlineKeyboardMarkup]:
     rows: List[List[InlineKeyboardButton]] = []
     status = result.get("status", "UNKNOWN")
+    permalink = result.get("permalink")
+    if isinstance(permalink, str) and permalink.startswith("https://"):
+        rows.append([InlineKeyboardButton("🔍 មើលលើ VirusTotal", url=permalink)])
+
     if (
         vt_scanner.api_key
         and not result.get("too_large")

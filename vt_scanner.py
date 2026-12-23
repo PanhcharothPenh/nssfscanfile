@@ -17,7 +17,7 @@ import os
 import socket
 import time
 from collections import OrderedDict, deque
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -106,7 +106,7 @@ def _verdict(malicious: int, suspicious: int) -> str:
     return "SAFE"
 
 
-def _counts(stats: Dict[str, int]) -> Dict[str, int]:
+def _counts(stats: Dict[str, int]) -> Dict[str, Any]:
     return {
         "malicious_count": stats.get("malicious", 0),
         "suspicious_count": stats.get("suspicious", 0),
@@ -115,6 +115,45 @@ def _counts(stats: Dict[str, int]) -> Dict[str, int]:
             stats.get(k, 0) for k in ("malicious", "suspicious", "harmless", "undetected")
         ),
     }
+
+
+_PRIORITY_ENGINES = (
+    "Microsoft", "Kaspersky", "BitDefender", "ESET-NOD32",
+    "Sophos", "CrowdStrike", "Symantec", "TrendMicro", "Fortinet",
+)
+
+
+def _extract_threat_info(attrs: Dict[str, Any]) -> Dict[str, Any]:
+    """Pull malware family label and top AV detections from VirusTotal attributes."""
+    ptc = attrs.get("popular_threat_classification") or {}
+    label = ptc.get("suggested_threat_label") or ""
+    if not label:
+        names = ptc.get("popular_threat_name") or []
+        if isinstance(names, list) and names and isinstance(names[0], dict):
+            label = names[0].get("value", "")
+
+    results = attrs.get("last_analysis_results") or {}
+    detections: List[str] = []
+    seen_engines = set()
+    for eng in _PRIORITY_ENGINES:
+        entry = results.get(eng)
+        if isinstance(entry, dict) and entry.get("category") == "malicious":
+            verdict = entry.get("result") or "Malicious"
+            detections.append(f"{eng}: {verdict}")
+            seen_engines.add(eng)
+            if len(detections) >= 4:
+                break
+    if len(detections) < 4:
+        for eng, entry in results.items():
+            if eng in seen_engines:
+                continue
+            if isinstance(entry, dict) and entry.get("category") == "malicious":
+                verdict = entry.get("result") or "Malicious"
+                detections.append(f"{eng}: {verdict}")
+                if len(detections) >= 4:
+                    break
+
+    return {"threat_label": str(label), "top_detections": detections}
 
 
 class VirusTotalScanner:
@@ -319,6 +358,7 @@ class VirusTotalScanner:
             "type_description": attrs.get("type_description", "File"),
             "permalink": permalink,
             **_counts(stats),
+            **_extract_threat_info(attrs),
         }
         self.cache.set(cache_key, res)
         return res
@@ -355,6 +395,7 @@ class VirusTotalScanner:
             "type_description": attrs.get("type_description", "File"),
             "permalink": f"https://www.virustotal.com/gui/file/{digest}",
             **_counts(stats),
+            **_extract_threat_info(attrs),
         }
         self.cache.set(cache_key, res)
         return res

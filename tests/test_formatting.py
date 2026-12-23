@@ -118,3 +118,31 @@ def test_pick_worst_vt_report_and_is_file_flagged():
     assert is_file_flagged("invoice.pdf.rar", {"status": "UNKNOWN", "scanned": False, "high_risk_file_type": False})
     assert is_file_flagged("salary.docm", {"status": "UNKNOWN", "scanned": False, "high_risk_file_type": False})
     assert not is_file_flagged("notes.txt", {"status": "UNKNOWN", "scanned": False, "high_risk_file_type": False})
+
+
+def test_scanned_file_report_shows_threat_details_and_brand_lure_warning():
+    from scan_service import filename_warnings
+
+    msg = format_file_report("ABA Tower II 017 .rar", {
+        "status": "DANGEROUS",
+        "scanned": True,
+        "malicious_count": 18,
+        "suspicious_count": 0,
+        "total_engines": 65,
+        "threat_label": "trojan.stealer/lumma",
+        "top_detections": ["Microsoft: Trojan:Win32/Lumma"],
+        "type_description": "RAR archive",
+        "sha256": "b" * 64,
+        "permalink": "https://www.virustotal.com/gui/file/" + "b" * 64,
+    })
+    assert "trojan.stealer/lumma" in msg
+    assert "Microsoft: Trojan:Win32/Lumma" in msg
+    assert "RAR archive" in msg
+    assert "បើបានបើករួចហើយ" in msg
+    assert '<a href="https://www.virustotal.com/gui/file/' in msg
+
+    w_brand = filename_warnings("ABA Tower II 017 .rar")
+    assert w_brand["high"] is True
+    assert "ABA" in " ".join(w_brand["reasons"])
+    # 'aba' inside 'database' must not trigger brand lure
+    assert filename_warnings("database_backup.zip")["high"] is False

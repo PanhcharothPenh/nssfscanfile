@@ -3,6 +3,7 @@ results, per-user rate limiting, and Telegram-safe (HTML) report formatting."""
 import asyncio
 import html
 import os
+import re
 import time
 from collections import defaultdict, deque
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -194,8 +195,8 @@ def format_text_report(ai_report: Dict[str, Any], vt_reports: List[Dict[str, Any
 FILE_STEPS = {
     "DANGEROUS": [
         "⛔ កុំចុចបើក ឬដំណើរការឯកសារនេះ។",
-        "🚫 Block និង Report គណនីដែលបានផ្ញើ។",
-        "🗑️ លុបសារ និងឯកសារនេះចេញភ្លាមៗ។",
+        "🚫 Block និង Report គណនីដែលបានផ្ញើ រួចលុបឯកសារនេះចេញភ្លាមៗ។",
+        "🆘 <b>បើបានបើករួចហើយ៖</b> ផ្តាច់អ៊ីនធឺណិត ស្កេន Antivirus ប្តូរលេខសម្ងាត់/Log out ធនាគារ &amp; Telegram និងទាក់ទង IT Security។",
     ],
     "SUSPICIOUS": [
         "⚠️ កុំប្រញាប់បើក ឬដំណើរការឯកសារនេះ។",
@@ -228,9 +229,10 @@ PACKED_OR_EXEC_EXTS = {".rar", ".zip", ".7z", ".iso", ".exe", ".apk", ".msi", ".
 EXEC_EXTS = {".exe", ".apk", ".msi", ".scr", ".bat", ".cmd", ".vbs", ".jar", ".ps1"}
 ARCHIVE_EXTS = {".rar", ".zip", ".7z", ".iso"}
 LURE_WORDS = [
-    "invitation", "invoice", "payment", "salary", "urgent", "receipt",
+    "invitation", "invoice", "payment", "salary", "urgent", "receipt", "contract", "payroll",
     "លិខិតអញ្ជើញ", "វិក្កយបត្រ", "ប្រាក់ខែ", "បន្ទាន់", "ប័ណ្ណ", "សំបុត្រ", "ដំណឹង", "ជូនពរ",
 ]
+BRAND_LURE_TOKENS = {"aba", "acleda", "wing", "canadia", "sathapana", "nssf", "bakong", "khqr"}
 
 
 def filename_warnings(filename: str) -> Dict[str, Any]:
@@ -252,6 +254,15 @@ def filename_warnings(filename: str) -> Dict[str, Any]:
     elif ext2 in (".docm", ".xlsm"):
         reasons.append(f"ឯកសារមាន Macro ({ext2}) ដែលអាចដំណើរការកូដអាក្រក់")
         high = True
+
+    tokens = set(re.split(r"[^a-z0-9]+", name))
+    brand_hits = sorted(tokens & BRAND_LURE_TOKENS)
+    if brand_hits:
+        reasons.append(
+            f"ឈ្មោះឯកសារភ្ជាប់ឈ្មោះធនាគារ/ស្ថាប័ន ({', '.join(b.upper() for b in brand_hits)}) ដែលជនបោកប្រាស់និយមប្រើបន្លំ"
+        )
+        if ext2 in PACKED_OR_EXEC_EXTS or ext2 in (".docm", ".xlsm"):
+            high = True
     if any(w in name for w in LURE_WORDS):
         reasons.append("ឈ្មោះប្រើពាក្យទាក់ទាញដែលជនបោកប្រាស់ប្រើញឹកញាប់ (លិខិតអញ្ជើញ វិក្កយបត្រ ប្រាក់ខែ…)")
     return {"high": high, "reasons": reasons}
@@ -285,8 +296,18 @@ def format_file_report(filename: str, vt_result: Dict[str, Any]) -> str:
             f"🔬 {vt_result.get('malicious_count', 0)} malicious · {vt_result.get('suspicious_count', 0)} suspicious"
             f" (of {vt_result.get('total_engines', 0)} engines)"
         )
+        if vt_result.get("threat_label"):
+            parts.append(f"🦠 <b>ប្រភេទមេរោគ៖</b> <code>{_e(vt_result['threat_label'])}</code>")
+        if vt_result.get("top_detections"):
+            det_str = ", ".join(_e(d) for d in vt_result["top_detections"][:4])
+            parts.append(f"🛡️ <b>រកឃើញដោយ៖</b> {det_str}")
+        if vt_result.get("type_description"):
+            parts.append(f"📄 <b>ប្រភេទឯកសារពិត៖</b> {_e(vt_result['type_description'])}")
+        if vt_result.get("sha256"):
+            parts.append(f"🔑 <b>SHA-256៖</b> <code>{_e(vt_result['sha256'])}</code>")
         if vt_result.get("permalink"):
-            parts.append(f"🔗 {_e(vt_result['permalink'])}")
+            href = html.escape(str(vt_result["permalink"]), quote=True)
+            parts.append(f'🔗 <a href="{href}">មើលលទ្ធផលលម្អិតលើ VirusTotal</a>')
     else:
         if vt_result.get("too_large"):
             flagged = bool(warn and warn["high"])
