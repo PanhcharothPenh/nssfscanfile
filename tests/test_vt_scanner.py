@@ -157,3 +157,22 @@ def test_hash_lookup_known_unknown_and_unconfigured():
     assert r["status"] == "UNKNOWN" and r["not_found"] is True  # never "SAFE"
 
     assert run(VirusTotalScanner(api_key="").lookup_hash(h))["status"] == "UNKNOWN"
+
+
+def test_resolve_short_url_follows_redirect_and_blocks_private_ips():
+    from vt_scanner import resolve_short_url
+
+    def ok_handler(req):
+        if str(req.url) == "https://bit.ly/demo":
+            return httpx.Response(302, headers={"Location": "https://aba-verify.xyz/login"})
+        return httpx.Response(200)
+
+    final = run(resolve_short_url("https://bit.ly/demo", transport=httpx.MockTransport(ok_handler)))
+    assert final == "https://aba-verify.xyz/login"
+
+    def ssrf_handler(req):
+        return httpx.Response(302, headers={"Location": "http://127.0.0.1:8080/admin"})
+
+    blocked = run(resolve_short_url("https://bit.ly/evil", transport=httpx.MockTransport(ssrf_handler)))
+    assert blocked is None
+    assert run(resolve_short_url("http://169.254.169.254/latest/meta-data")) is None

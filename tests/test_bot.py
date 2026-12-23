@@ -103,3 +103,149 @@ def test_virustotal_report_link_uses_its_hash(monkeypatch):
     upd, msg = make_update(f"https://www.virustotal.com/gui/file/{h}/detection")
     run_handler(upd)
     assert seen == [h]
+
+
+def test_inline_button_urls_are_scanned(monkeypatch):
+    monkeypatch.setattr(bot, "alog_scan_event", AsyncMock())
+    btn = SimpleNamespace(url="https://aba-verify.xyz/claim")
+    upd, msg = make_update("Click below to verify your ABA account urgently")
+    msg.reply_markup = SimpleNamespace(inline_keyboard=[[btn]])
+    run_handler(upd)
+    reply = msg.reply_text.await_args.args[0]
+    assert "aba-verify.xyz" in reply
+
+
+def test_scan_command_can_scan_replied_message(monkeypatch):
+    monkeypatch.setattr(bot, "alog_scan_event", AsyncMock())
+    upd, msg = make_update("/scan", chat_type="supergroup")
+    reply_msg = SimpleNamespace(
+        text="URGENT ABA account suspended send OTP https://aba-verify.xyz",
+        caption=None, entities=[], caption_entities=[], reply_markup=None,
+        document=None, photo=None,
+        from_user=SimpleNamespace(id=99, first_name="Scammer", last_name="", username="scam"),
+        message_id=77,
+    )
+    msg.reply_to_message = reply_msg
+    run_handler(upd)
+    assert "🔴" in msg.reply_text.await_args.args[0]
+
+
+def test_group_warns_on_disguised_archive_file(monkeypatch):
+    monkeypatch.setattr(bot, "alog_scan_event", AsyncMock())
+    upd, msg = make_update(chat_type="supergroup")
+    msg.document = SimpleNamespace(file_name="invoice.pdf.rar", file_size=60_000_000, file_id="f")
+    bot.rate_limiter = bot.UserRateLimiter(100)
+    asyncio.run(bot.handle_document(upd, MagicMock()))
+    msg.reply_text.assert_awaited_once()
+    assert "ព្រមាន" in msg.reply_text.await_args.args[0]
+
+
+def test_group_auto_delete_when_protect_enabled(monkeypatch, tmp_path):
+    import importlib
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "protect.db"))
+    import config, database
+    importlib.reload(config)
+    importlib.reload(database)
+    importlib.reload(bot)
+
+    monkeypatch.setattr(bot, "alog_scan_event", AsyncMock())
+    database.set_group_settings(5, auto_delete=True)
+
+    upd, msg = make_update(
+        "URGENT ABA account suspended, send OTP https://aba-verify.xyz",
+        chat_type="supergroup",
+    )
+    msg.delete = AsyncMock()
+    run_handler(upd)
+    msg.delete.assert_awaited_once()
+    assert "ត្រូវបានលុបស្វ័យប្រវត្តិ" in msg.reply_text.await_args.args[0]
+
+
+def test_callback_recheck_file_and_report_and_admin_delete(monkeypatch):
+    monkeypatch.setattr(bot, "alog_scan_event", AsyncMock())
+    bot.rate_limiter = bot.UserRateLimiter(100)
+    h = "c" * 64
+    tok = bot._encode_sha256_token(h)
+
+    async def fake_lookup(digest):
+        return {"status": "DANGEROUS", "scanned": True, "filename": "bad.exe",
+                "malicious_count": 12, "suspicious_count": 0, "total_engines": 70, "sha256": digest}
+
+    monkeypatch.setattr(bot.vt_scanner, "lookup_hash", fake_lookup)
+    monkeypatch.setattr(bot.vt_scanner, "api_key", "k")
+
+    query = MagicMock()
+    query.data = f"rf:{tok}"
+    query.from_user = SimpleNamespace(id=1, first_name="A", last_name="", username="a")
+    query.message = SimpleNamespace(chat=SimpleNamespace(id=5, type="private"), text="old")
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), MagicMock()))
+    assert "🔴" in query.edit_message_text.await_args.args[0]
+
+    # One-tap report
+    query.data = "rpt:TEXT:SAFE"
+    query.answer.reset_mock()
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), MagicMock()))
+    assert query.answer.await_args.kwargs.get("show_alert") is True
+
+    # Non-admin cannot delete in group
+    ctx = MagicMock()
+    ctx.bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="member"))
+    query.data = "del:42"
+    query.message = SimpleNamespace(chat=SimpleNamespace(id=5, type="supergroup"), text_html="warn")
+    query.answer.reset_mock()
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), ctx))
+    assert "Admin" in query.answer.await_args.args[0]
+
+    # Admin can delete in group
+    ctx.bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="administrator"))
+    ctx.bot.delete_message = AsyncMock()
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), ctx))
+    ctx.bot.delete_message.assert_awaited_once_with(chat_id=5, message_id=42)
+
+
+def test_photo_handler_with_mocked_ocr(monkeypatch):
+    monkeypatch.setattr(bot, "alog_scan_event", AsyncMock())
+    monkeypatch.setattr(bot.ai_analyzer, "gemini_key", "g-key")
+    monkeypatch.setattr(
+        bot.ai_analyzer, "extract_text_from_image",
+        AsyncMock(return_value="URGENT ABA suspended send OTP https://aba-verify.xyz"),
+    )
+    upd, msg = make_update()
+    msg.photo = [SimpleNamespace(file_id="p1")]
+    ctx = MagicMock()
+    tg_file = MagicMock()
+    tg_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"fakejpg"))
+    ctx.bot.get_file = AsyncMock(return_value=tg_file)
+    bot.rate_limiter = bot.UserRateLimiter(100)
+
+    asyncio.run(bot.handle_photo(upd, ctx))
+    reply = msg.reply_text.await_args.args[0]
+    assert "អត្ថបទពីរូបភាព" in reply and "🔴" in reply
+
+
+def test_callback_url_recheck_works_statelessly_from_message_text(monkeypatch):
+    monkeypatch.setattr(bot, "alog_scan_event", AsyncMock())
+    bot.rate_limiter = bot.UserRateLimiter(100)
+    bot._pending_url_rechecks._data.clear()
+
+    async def fake_scan_url(url):
+        return {
+            "scanned": True, "target": url, "status": "DANGEROUS",
+            "malicious_count": 8, "suspicious_count": 0, "total_engines": 70,
+        }
+
+    monkeypatch.setattr(bot.vt_scanner, "scan_url", fake_scan_url)
+
+    query = MagicMock()
+    query.data = "ru:coldstart"
+    query.from_user = SimpleNamespace(id=1, first_name="A", last_name="", username="a")
+    query.message = SimpleNamespace(
+        chat=SimpleNamespace(id=5, type="private"),
+        text="• https://evil-phish.xyz ➔ កំពុងវិភាគ",
+    )
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), MagicMock()))
+    assert "🔴" in query.edit_message_text.await_args.args[0]

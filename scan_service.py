@@ -6,8 +6,11 @@ import os
 import time
 from collections import defaultdict, deque
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlparse
 
+from ai_analyzer import SHORTENERS, analyze_url_structure
 from config import MAX_URLS_PER_MESSAGE
+from vt_scanner import resolve_short_url
 
 FOOTER = "រៀបចំដោយ៖ ការិយាល័យសុវត្ថិភាពបច្ចេកវិទ្យាព័ត៌មាន"
 
@@ -71,13 +74,74 @@ def combine_risk(ai_level: str, vt_reports: Iterable[Dict[str, Any]]) -> str:
     return level
 
 
+_SEVERITY_ORDER = {"DANGEROUS": 4, "SUSPICIOUS": 3, "ANALYZING": 2, "UNKNOWN": 1, "SAFE": 0}
+
+
+def pick_worst_vt_report(vt_reports: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+    reports = list(vt_reports)
+    if not reports:
+        return {}
+    return max(reports, key=lambda r: (_SEVERITY_ORDER.get(r.get("status", "UNKNOWN"), 0), r.get("malicious_count", 0)))
+
+
+async def _expand_short_urls(urls: List[str]) -> Dict[str, str]:
+    targets = [u for u in urls if (urlparse(u).hostname or "").lower() in SHORTENERS]
+    if not targets:
+        return {}
+    results = await asyncio.gather(*[resolve_short_url(u) for u in targets], return_exceptions=True)
+    expanded: Dict[str, str] = {}
+    for src, dest in zip(targets, results):
+        if isinstance(dest, str) and dest:
+            expanded[src] = dest
+    return expanded
+
+
 async def scan_text(
     analyzer, vt_scanner, text: str, extra_urls: Optional[Iterable[str]] = None
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], str]:
-    """Run the analyzer and scan up to MAX_URLS_PER_MESSAGE links in parallel."""
+    """Run the analyzer, expand shortened URLs, and scan up to MAX_URLS_PER_MESSAGE links."""
     ai_report = await analyzer.analyze_message(text, extra_urls=extra_urls)
-    urls = ai_report.get("urls_found", [])[:MAX_URLS_PER_MESSAGE]
-    vt_reports = list(await asyncio.gather(*[vt_scanner.scan_url(u) for u in urls])) if urls else []
+    urls = list(ai_report.get("urls_found", []))[:MAX_URLS_PER_MESSAGE]
+
+    resolved_urls = await _expand_short_urls(urls) if urls else {}
+    scan_targets: List[str] = []
+    seen_targets = set()
+
+    if resolved_urls:
+        ai_report["resolved_urls"] = resolved_urls
+        extra_score = 0
+        new_factors = list(ai_report.get("threat_factors", []))
+        for src, dest in resolved_urls.items():
+            for sig in analyze_url_structure(dest):
+                extra_score += sig["score"]
+                factor = f"🔗 {sig['reason']}"
+                if factor not in new_factors:
+                    new_factors.append(factor)
+            key = dest.lower()
+            if key not in seen_targets:
+                seen_targets.add(key)
+                scan_targets.append(dest)
+        if extra_score:
+            new_score = min(ai_report["risk_score"] + extra_score, 100)
+            if hasattr(analyzer, "_build_result"):
+                rebuilt = analyzer._build_result(new_score, new_factors, ai_report.get("urls_found", []))
+                rebuilt["resolved_urls"] = resolved_urls
+                ai_report = rebuilt
+            else:
+                ai_report["risk_score"] = new_score
+                ai_report["threat_factors"] = new_factors
+                if new_score >= 65:
+                    ai_report["risk_level"] = "DANGEROUS"
+                elif new_score >= 35 and ai_report["risk_level"] == "SAFE":
+                    ai_report["risk_level"] = "SUSPICIOUS"
+
+    for u in urls:
+        if u.lower() not in seen_targets:
+            seen_targets.add(u.lower())
+            scan_targets.append(u)
+
+    scan_targets = scan_targets[:MAX_URLS_PER_MESSAGE]
+    vt_reports = list(await asyncio.gather(*[vt_scanner.scan_url(u) for u in scan_targets])) if scan_targets else []
     level = combine_risk(ai_report["risk_level"], vt_reports)
     if any(v.get("status") == "DANGEROUS" for v in vt_reports):
         ai_report["risk_score"] = max(ai_report["risk_score"], 90)
@@ -114,6 +178,9 @@ def format_text_report(ai_report: Dict[str, Any], vt_reports: List[Dict[str, Any
     ]
     if ai_report.get("threat_factors"):
         parts.append("📌 <b>សញ្ញាណហានិភ័យ៖</b>\n" + "\n".join(f"• {_e(f)}" for f in ai_report["threat_factors"]))
+    if ai_report.get("resolved_urls"):
+        lines = [f"• <code>{_e(s)}</code> ➔ <code>{_e(d)}</code>" for s, d in ai_report["resolved_urls"].items()]
+        parts.append("🔀 <b>តំណភ្ជាប់បង្រួម (Expanded URLs)៖</b>\n" + "\n".join(lines))
     if vt_reports:
         parts.append("🌐 <b>លទ្ធផលស្កេនតំណភ្ជាប់ (VirusTotal)៖</b>\n" + "\n".join(_vt_line(v) for v in vt_reports))
     steps = ai_report.get("action_steps") or []
@@ -188,6 +255,18 @@ def filename_warnings(filename: str) -> Dict[str, Any]:
     if any(w in name for w in LURE_WORDS):
         reasons.append("ឈ្មោះប្រើពាក្យទាក់ទាញដែលជនបោកប្រាស់ប្រើញឹកញាប់ (លិខិតអញ្ជើញ វិក្កយបត្រ ប្រាក់ខែ…)")
     return {"high": high, "reasons": reasons}
+
+
+def is_file_flagged(filename: str, vt_result: Dict[str, Any]) -> bool:
+    """True when a file should trigger a group-chat warning even if VirusTotal didn't finish."""
+    status = vt_result.get("status", "UNKNOWN")
+    if status in ("DANGEROUS", "SUSPICIOUS"):
+        return True
+    if vt_result.get("high_risk_file_type"):
+        return True
+    if not vt_result.get("scanned") and not vt_result.get("hash_lookup"):
+        return bool(filename_warnings(filename)["high"])
+    return False
 
 
 def format_file_report(filename: str, vt_result: Dict[str, Any]) -> str:

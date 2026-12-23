@@ -51,29 +51,40 @@ def find_terms(text: str, terms: Iterable[str]) -> List[str]:
 
 
 # --- vocabularies --------------------------------------------------------------
-BANK_TERMS = ["aba", "acleda", "wing", "canadia", "sathapana", "អេស៊ីលីដា", "វីង", "ធនាគារ", "bank"]
+BANK_TERMS = [
+    "aba", "acleda", "wing", "canadia", "sathapana", "prince bank", "phillip bank",
+    "bakong", "khqr", "nssf", "telegram",
+    "អេស៊ីលីដា", "វីង", "ធនាគារ", "បាគង", "ប.ស.ស", "បេឡាជាតិសន្តិសុខសង្គម", "bank",
+]
 URGENCY_TERMS = [
-    "urgent", "immediately", "suspended", "blocked", "legal action", "police", "penalty",
-    "within 24 hours", "last warning", "account will be closed",
-    "បន្ទាន់", "បិទគណនី", "គំរាម", "តុលាការ", "ប៉ូលីស", "ពិន័យ", "ប្រញាប់",
+    "urgent", "immediately", "suspended", "deactivated", "locked", "blocked",
+    "legal action", "police", "penalty", "within 24 hours", "last warning",
+    "account will be closed", "verify now", "confirm immediately", "expire",
+    "បន្ទាន់", "បិទគណនី", "ផ្អាកគណនី", "ចាក់សោ", "ផុតកំណត់",
+    "គំរាម", "តុលាការ", "ប៉ូលីស", "ពិន័យ", "ប្រញាប់", "បញ្ជាក់ជាបន្ទាន់",
 ]
 OTP_TERMS = [
-    "otp", "verification code", "confirm code", "pin code", "your pin", "password",
-    "send me the code", "លេខកូដ", "ពាក្យសម្ងាត់", "ផ្ទៀងផ្ទាត់លេខកូដ",
+    "otp", "2fa", "verification code", "confirm code", "login code", "security code",
+    "recovery code", "seed phrase", "pin code", "your pin", "password",
+    "send me the code", "លេខកូដ", "ពាក្យសម្ងាត់", "លេខសម្ងាត់",
+    "កូដសុវត្ថិភាព", "កូដផ្ទៀងផ្ទាត់", "ផ្ទៀងផ្ទាត់លេខកូដ",
 ]
 TRANSFER_TERMS = [
     "transfer", "send money", "deposit", "pay fee", "processing fee",
-    "ផ្ទេរប្រាក់", "ផ្ញើលុយ", "បញ្ចូលលុយ", "បង់ថ្លៃ",
+    "unlock fee", "tax fee", "ផ្ទេរប្រាក់", "ផ្ញើលុយ", "បញ្ចូលលុយ", "បង់ថ្លៃ", "បង់ប្រាក់",
 ]
 SCAM_TRICK_TERMS = [
     "winner", "you won", "claim reward", "claim your", "free money", "guaranteed profit",
     "easy income", "work from home", "invest", "crypto", "double your",
+    "airdrop", "giveaway", "telegram premium", "gift link", "vote for",
     "ឈ្នះរង្វាន់", "ចំណេញច្រើន", "ការងារ", "វិនិយោគ", "ឈ្នះ",
+    "ប្រាក់ឧបត្ថម្ភ", "រង្វាន់", "ឥតគិតថ្លៃ", "ចុះឈ្មោះទទួល",
 ]
 # Phrases that show a message is *warning about* scams, not committing one.
 AWARENESS_TERMS = [
     "do not share", "don't share", "never share", "never ask", "beware", "be careful",
-    "កុំចែករំលែក", "កុំផ្តល់", "ប្រយ័ត្ន", "ប្រុងប្រយ័ត្ន",
+    "scam alert", "fake news",
+    "កុំចែករំលែក", "កុំផ្តល់", "ប្រយ័ត្ន", "ប្រុងប្រយ័ត្ន", "ព័ត៌មានក្លែងក្លាយ", "កុំជឿ",
 ]
 
 OFFICIAL_DOMAINS = {
@@ -82,15 +93,18 @@ OFFICIAL_DOMAINS = {
     "wing": ["wingmoney.com", "wingbank.com.kh"],
     "canadia": ["canadiabank.com.kh", "canadiabank.com"],
     "sathapana": ["sathapana.com.kh"],
+    "nssf": ["nssf.gov.kh"],
+    "bakong": ["bakong.nbc.gov.kh", "nbc.gov.kh"],
+    "telegram": ["telegram.org", "t.me", "telegram.me"],
 }
 # Brands short enough to appear inside normal words: match as a whole label token only.
 TOKEN_ONLY_BRANDS = {"aba", "wing"}
 
 SHORTENERS = {
     "bit.ly", "tinyurl.com", "t.co", "cutt.ly", "is.gd", "rb.gy", "shorturl.at",
-    "ow.ly", "goo.gl", "s.id", "tiny.cc", "rebrand.ly",
+    "ow.ly", "goo.gl", "s.id", "tiny.cc", "rebrand.ly", "lnkd.in", "buff.ly",
 }
-SUSPICIOUS_TLDS = {"xyz", "top", "vip", "click", "icu", "cc", "buzz", "work", "rest", "cfd", "sbs"}
+SUSPICIOUS_TLDS = {"xyz", "top", "vip", "click", "icu", "cc", "buzz", "work", "rest", "cfd", "sbs", "tk", "ml", "ga"}
 
 _BARE_TLDS = "com|net|org|info|kh|xyz|top|vip|club|online|site|link|cc|ly|me|io|app|shop|live|icu|click|co"
 URL_RE = re.compile(
@@ -130,7 +144,7 @@ def analyze_url_structure(url: str) -> List[Dict[str, Any]]:
 
     if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host):
         signals.append({"score": 20, "reason": f"Link uses a raw IP address ({host})"})
-    if "xn--" in host:
+    if "xn--" in host or any(ord(c) > 127 for c in host):
         signals.append({"score": 25, "reason": f"Link uses punycode / look-alike characters ({host})"})
     if host in SHORTENERS:
         signals.append({"score": 15, "reason": f"Shortened link hides destination ({host})"})
@@ -175,11 +189,73 @@ class AIThreatAnalyzer:
 
         result = self._rule_based_scan(text or "", urls)
 
-        if (self.gemini_key or self.openai_key) and 20 <= result["risk_score"] < 65:
-            opinion = await self._llm_opinion(text)
+        if (self.gemini_key or self.openai_key) and (
+            20 <= result["risk_score"] < 65 or (urls and 5 <= result["risk_score"] < 65)
+        ):
+            llm_input = text or ""
+            if extra_urls:
+                extra_str = ", ".join(u for u in urls if u not in llm_input)
+                if extra_str:
+                    llm_input = f"{llm_input}\n[Hidden/Button URLs: {extra_str}]".strip()
+            opinion = await self._llm_opinion(llm_input)
             if opinion:
                 result = self._apply_opinion(result, opinion)
         return result
+
+    async def extract_text_from_image(self, image_bytes: bytes, mime_type: str = "image/jpeg") -> Optional[str]:
+        """Use configured Vision LLM (Gemini or OpenAI) to extract text/URLs from a screenshot.
+        Returns extracted text or None if no Vision key is configured or extraction fails."""
+        if not (self.gemini_key or self.openai_key) or not image_bytes:
+            return None
+        import base64
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        prompt = (
+            "Extract all visible text, URLs, domains, phone numbers, and QR link text from this image verbatim. "
+            "If there is no readable text or link, reply with NONE."
+        )
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                if self.gemini_key:
+                    r = await client.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:generateContent",
+                        headers={"x-goog-api-key": self.gemini_key},
+                        json={
+                            "contents": [{
+                                "parts": [
+                                    {"text": prompt},
+                                    {"inline_data": {"mime_type": mime_type, "data": b64}},
+                                ]
+                            }],
+                            "generationConfig": {"temperature": 0, "maxOutputTokens": 600},
+                        },
+                    )
+                    r.raise_for_status()
+                    text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                else:
+                    r = await client.post(
+                        "https://api.openai.com/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {self.openai_key}"},
+                        json={
+                            "model": self.openai_model,
+                            "temperature": 0,
+                            "max_tokens": 600,
+                            "messages": [{
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": prompt},
+                                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                                ],
+                            }],
+                        },
+                    )
+                    r.raise_for_status()
+                    text = r.json()["choices"][0]["message"]["content"].strip()
+            if not text or text.upper() == "NONE":
+                return None
+            return text
+        except Exception as e:
+            logger.warning("Vision text extraction failed: %s", e)
+            return None
 
     # -- rules ---------------------------------------------------------------
     def _rule_based_scan(self, raw_text: str, urls: List[str]) -> Dict[str, Any]:

@@ -29,7 +29,7 @@ from config import (
     WEBHOOK_SECRET,
 )
 from database import aget_recent_scans, aget_soc_stats, aget_user_analytics, alog_scan_event
-from scan_service import SCORES, UserRateLimiter, scan_text
+from scan_service import SCORES, UserRateLimiter, pick_worst_vt_report, scan_text
 from vt_scanner import VirusTotalScanner
 
 logging.basicConfig(level=logging.INFO)
@@ -135,7 +135,7 @@ async def api_scan_text(payload: ScanTextRequest, request: Request):
         chat_id="WEB_SIMULATOR", chat_type="web", sender_id="web_user",
         scan_type="URL" if ai_report.get("urls_found") else "TEXT", input_summary=text,
         risk_level=level, risk_score=ai_report["risk_score"], threat_details=ai_report,
-        virustotal_details=vt_reports[0] if vt_reports else {},
+        virustotal_details=pick_worst_vt_report(vt_reports),
         user_name="Web Simulator User", ip_address=get_client_ip(request),
     )
     return {"status": "success", "highest_risk": level, "ai_report": ai_report, "vt_reports": vt_reports}

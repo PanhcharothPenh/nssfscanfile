@@ -77,3 +77,44 @@ def test_flagged_big_file_has_no_help_block_but_plain_big_file_does():
     assert "virustotal.com" not in flagged and "20MB" not in flagged and "ព្រមាន" in flagged
     plain = format_file_report("holiday.mp4", s.file_too_large_result("holiday.mp4", 30_000_000))
     assert "virustotal.com" in plain and "មិនទាន់បានស្កេន" in plain and "🟢" not in plain
+
+
+def test_scan_text_expands_short_url_and_flags_destination(monkeypatch):
+    import asyncio
+    import scan_service
+    from ai_analyzer import AIThreatAnalyzer
+
+    async def fake_resolve(url, **kw):
+        return "https://aba-login-verify.xyz" if "bit.ly" in url else None
+
+    seen_urls = []
+
+    class FakeVT:
+        async def scan_url(self, u):
+            seen_urls.append(u)
+            return {"scanned": True, "target": u, "status": "SAFE", "malicious_count": 0,
+                    "suspicious_count": 0, "total_engines": 70}
+
+    monkeypatch.setattr(scan_service, "resolve_short_url", fake_resolve)
+    ai_report, vt_reports, level = asyncio.run(
+        scan_service.scan_text(AIThreatAnalyzer(), FakeVT(), "Check https://bit.ly/abc")
+    )
+    assert ai_report["resolved_urls"]["https://bit.ly/abc"] == "https://aba-login-verify.xyz"
+    assert "https://aba-login-verify.xyz" in seen_urls
+    assert level in ("SUSPICIOUS", "DANGEROUS")
+    rendered = format_text_report(ai_report, vt_reports)
+    assert "aba-login-verify.xyz" in rendered
+
+
+def test_pick_worst_vt_report_and_is_file_flagged():
+    from scan_service import is_file_flagged, pick_worst_vt_report
+
+    worst = pick_worst_vt_report([
+        {"status": "SAFE", "malicious_count": 0},
+        {"status": "DANGEROUS", "malicious_count": 8},
+        {"status": "SUSPICIOUS", "malicious_count": 1},
+    ])
+    assert worst["status"] == "DANGEROUS"
+    assert is_file_flagged("invoice.pdf.rar", {"status": "UNKNOWN", "scanned": False, "high_risk_file_type": False})
+    assert is_file_flagged("salary.docm", {"status": "UNKNOWN", "scanned": False, "high_risk_file_type": False})
+    assert not is_file_flagged("notes.txt", {"status": "UNKNOWN", "scanned": False, "high_risk_file_type": False})

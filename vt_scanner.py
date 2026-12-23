@@ -11,11 +11,14 @@ Design rules (important for a security tool):
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import logging
 import os
+import socket
 import time
 from collections import OrderedDict, deque
 from typing import Any, Dict, Optional
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -53,7 +56,7 @@ class TTLCache:
         if not item:
             return None
         expires, value = item
-        if expires < time.monotonic():
+        if expires <= time.monotonic():
             self._data.pop(key, None)
             return None
         self._data.move_to_end(key)
@@ -178,6 +181,10 @@ class VirusTotalScanner:
     async def _poll_analysis(self, analysis_id: str) -> Optional[Dict[str, int]]:
         """Wait (bounded) for an analysis to complete. Returns stats or None."""
         waited = 0.0
+        if self.poll_seconds >= 1.0:
+            initial = min(3.0, self.poll_interval)
+            await asyncio.sleep(initial)
+            waited += initial
         while waited <= self.poll_seconds:
             resp = await self._request("GET", f"/analyses/{analysis_id}")
             if resp is not None and resp.status_code == 200:
@@ -359,3 +366,76 @@ class VirusTotalScanner:
             "File is larger than 20MB, so it could not be downloaded and was NOT scanned.",
             filename=filename, file_size=size, too_large=True, **self._type_hint(ext),
         )
+
+
+def _is_public_ip(raw_ip: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+async def _host_is_public(host: str, check_dns: bool = True) -> bool:
+    if not host or host in ("localhost", "localhost.localdomain"):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return _is_public_ip(host)
+    except ValueError:
+        pass
+    if not check_dns:
+        return True
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    return bool(infos) and all(_is_public_ip(info[4][0].split("%")[0]) for info in infos)
+
+
+async def resolve_short_url(
+    url: str,
+    max_hops: int = 4,
+    timeout: float = 3.0,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> Optional[str]:
+    """Safely follow HTTP redirects for a shortened URL (SSRF-protected).
+    Returns the final destination URL if different from ``url``, else None."""
+    current = url
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=False, timeout=timeout, transport=transport
+        ) as client:
+            for _ in range(max_hops):
+                parsed = urlparse(current)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                    break
+                if not await _host_is_public(parsed.hostname, check_dns=(transport is None)):
+                    return None
+                resp = await client.head(current)
+                if resp.status_code in (405, 501):
+                    async with client.stream("GET", current) as g:
+                        resp = g
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location:
+                        break
+                    nxt = urljoin(current, location)
+                    nxt_parsed = urlparse(nxt)
+                    if nxt_parsed.scheme not in ("http", "https") or not nxt_parsed.hostname:
+                        break
+                    if not await _host_is_public(nxt_parsed.hostname, check_dns=(transport is None)):
+                        return None
+                    current = nxt
+                else:
+                    break
+    except (httpx.HTTPError, ValueError, OSError):
+        return None
+    return current if current.lower() != url.lower() else None

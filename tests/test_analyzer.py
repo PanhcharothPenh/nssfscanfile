@@ -90,3 +90,13 @@ def test_llm_opinion_can_escalate_borderline(monkeypatch):
     base = asyncio.run(AIThreatAnalyzer().analyze_message(text))
     assert base["risk_level"] != "DANGEROUS"
     assert asyncio.run(a.analyze_message(text))["risk_level"] == "DANGEROUS"
+
+
+def test_nssf_bakong_telegram_lookalikes_and_idn():
+    assert any("NSSF" in s["reason"] for s in analyze_url_structure("https://nssf-claim-kh.xyz"))
+    assert not analyze_url_structure("https://www.nssf.gov.kh/news")
+    assert any("BAKONG" in s["reason"] for s in analyze_url_structure("https://bakong-verify.top"))
+    assert not analyze_url_structure("https://bakong.nbc.gov.kh/")
+    assert any("TELEGRAM" in s["reason"] for s in analyze_url_structure("https://telegram-premium-gift.com"))
+    assert not analyze_url_structure("https://telegram.org/faq")
+    assert any("punycode" in s["reason"] for s in analyze_url_structure("https://abаbank.com"))  # Cyrillic а

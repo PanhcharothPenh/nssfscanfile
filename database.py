@@ -73,6 +73,15 @@ def init_db() -> None:
                     conn.execute(f"ALTER TABLE scan_logs ADD COLUMN {col} TEXT DEFAULT ''")
                 except sqlite3.OperationalError:
                     pass  # column already exists
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS group_settings (
+                    chat_id TEXT PRIMARY KEY,
+                    auto_delete INTEGER DEFAULT 0,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
             conn.commit()
             conn.close()
             _initialized = True
@@ -285,6 +294,69 @@ async def aget_user_analytics() -> Dict[str, Any]:
 
 async def apurge_old_scans(days: int = RETENTION_DAYS) -> None:
     await asyncio.to_thread(purge_old_scans, days)
+
+
+def get_group_settings(chat_id) -> Dict[str, Any]:
+    cid = str(chat_id)
+    default = {"chat_id": cid, "auto_delete": False}
+    if supabase_client:
+        try:
+            resp = supabase_client.table("group_settings").select("*").eq("chat_id", cid).limit(1).execute()
+            if resp.data:
+                row = resp.data[0]
+                return {"chat_id": cid, "auto_delete": bool(row.get("auto_delete", False))}
+            return default
+        except Exception as e:
+            logger.debug("Supabase group_settings fallback to SQLite: %s", e)
+    try:
+        init_db()
+        conn = _connect()
+        row = conn.execute("SELECT auto_delete FROM group_settings WHERE chat_id = ?", (cid,)).fetchone()
+        conn.close()
+        if row:
+            return {"chat_id": cid, "auto_delete": bool(row["auto_delete"])}
+    except Exception as e:
+        logger.warning("SQLite get_group_settings error: %s", e)
+    return default
+
+
+def set_group_settings(chat_id, auto_delete: bool) -> Dict[str, Any]:
+    cid = str(chat_id)
+    val = bool(auto_delete)
+    if supabase_client:
+        try:
+            supabase_client.table("group_settings").upsert(
+                {"chat_id": cid, "auto_delete": val}
+            ).execute()
+            return {"chat_id": cid, "auto_delete": val}
+        except Exception as e:
+            logger.debug("Supabase group_settings upsert fallback to SQLite: %s", e)
+    try:
+        init_db()
+        conn = _connect()
+        conn.execute(
+            """
+            INSERT INTO group_settings (chat_id, auto_delete, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                auto_delete = excluded.auto_delete,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (cid, int(val)),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.warning("SQLite set_group_settings error: %s", e)
+    return {"chat_id": cid, "auto_delete": val}
+
+
+async def aget_group_settings(chat_id) -> Dict[str, Any]:
+    return await asyncio.to_thread(get_group_settings, chat_id)
+
+
+async def aset_group_settings(chat_id, auto_delete: bool) -> Dict[str, Any]:
+    return await asyncio.to_thread(set_group_settings, chat_id, auto_delete)
 
 
 try:
