@@ -218,12 +218,8 @@ def _text_reply_markup(
         _pending_url_rechecks.set(token, {"text": text, "urls": list(urls)})
         rows.append([InlineKeyboardButton("🔄 ពិនិត្យតំណភ្ជាប់ម្តងទៀត", callback_data=f"ru:{token}")])
 
-    if in_group:
-        if level in ("DANGEROUS", "SUSPICIOUS") and not deleted and isinstance(target_msg_id, int):
-            rows.append([InlineKeyboardButton("🗑️ លុបសារនេះ (Admin)", callback_data=f"del:{target_msg_id}")])
-    else:
-        scan_type = "URL" if urls else "TEXT"
-        rows.append([InlineKeyboardButton("🚩 រាយការណ៍លទ្ធផលខុស", callback_data=f"rpt:{scan_type}:{level}")])
+    if in_group and level in ("DANGEROUS", "SUSPICIOUS") and not deleted and isinstance(target_msg_id, int):
+        rows.append([InlineKeyboardButton("🗑️ លុបសារនេះ (Admin)", callback_data=f"del:{target_msg_id}")])
     return InlineKeyboardMarkup(rows) if rows else None
 
 
@@ -237,7 +233,7 @@ def _file_reply_markup(
     status = result.get("status", "UNKNOWN")
     permalink = result.get("permalink")
     if isinstance(permalink, str) and permalink.startswith("https://"):
-        rows.append([InlineKeyboardButton("🔍 មើលលើ VirusTotal", url=permalink)])
+        rows.append([InlineKeyboardButton("🔍 មើលលើវេបសាយ", url=permalink)])
 
     if (
         vt_scanner.api_key
@@ -248,11 +244,8 @@ def _file_reply_markup(
         if tok:
             rows.append([InlineKeyboardButton("🔄 ពិនិត្យឯកសារម្តងទៀត", callback_data=f"rf:{tok}")])
 
-    if in_group:
-        if status in ("DANGEROUS", "SUSPICIOUS") and not deleted and isinstance(target_msg_id, int):
-            rows.append([InlineKeyboardButton("🗑️ លុបសារនេះ (Admin)", callback_data=f"del:{target_msg_id}")])
-    else:
-        rows.append([InlineKeyboardButton("🚩 រាយការណ៍លទ្ធផលខុស", callback_data=f"rpt:FILE:{status}")])
+    if in_group and status in ("DANGEROUS", "SUSPICIOUS") and not deleted and isinstance(target_msg_id, int):
+        rows.append([InlineKeyboardButton("🗑️ លុបសារនេះ (Admin)", callback_data=f"del:{target_msg_id}")])
     return InlineKeyboardMarkup(rows) if rows else None
 
 

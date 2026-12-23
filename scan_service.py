@@ -13,7 +13,7 @@ from ai_analyzer import SHORTENERS, analyze_url_structure
 from config import MAX_URLS_PER_MESSAGE
 from vt_scanner import resolve_short_url
 
-FOOTER = "រៀបចំដោយ៖ ការិយាល័យសុវត្ថិភាពបច្ចេកវិទ្យាព័ត៌មាន"
+FOOTER = "រៀបចំដោយ៖ ការិយាល័យសុវត្ថិភាពបច្ចេកវិទ្យាព័ត៌មាន នៃនាយកដ្ឋាន ប.ព"
 
 BADGES = {
     "DANGEROUS": "🔴 <b>គ្រោះថ្នាក់ខ្លាំង</b>",
@@ -292,22 +292,10 @@ def format_file_report(filename: str, vt_result: Dict[str, Any]) -> str:
         f"🏷️ <b>ស្ថានភាព៖</b> {badge}",
     ]
     if vt_result.get("scanned"):
-        parts.append(
-            f"🔬 {vt_result.get('malicious_count', 0)} malicious · {vt_result.get('suspicious_count', 0)} suspicious"
-            f" (of {vt_result.get('total_engines', 0)} engines)"
-        )
         if vt_result.get("threat_label"):
             parts.append(f"🦠 <b>ប្រភេទមេរោគ៖</b> <code>{_e(vt_result['threat_label'])}</code>")
-        if vt_result.get("top_detections"):
-            det_str = ", ".join(_e(d) for d in vt_result["top_detections"][:4])
-            parts.append(f"🛡️ <b>រកឃើញដោយ៖</b> {det_str}")
         if vt_result.get("type_description"):
-            parts.append(f"📄 <b>ប្រភេទឯកសារពិត៖</b> {_e(vt_result['type_description'])}")
-        if vt_result.get("sha256"):
-            parts.append(f"🔑 <b>SHA-256៖</b> <code>{_e(vt_result['sha256'])}</code>")
-        if vt_result.get("permalink"):
-            href = html.escape(str(vt_result["permalink"]), quote=True)
-            parts.append(f'🔗 <a href="{href}">មើលលទ្ធផលលម្អិតលើ VirusTotal</a>')
+            parts.append(f"📄 <b>ប្រភេទឯកសារ៖</b> {_e(vt_result['type_description'])}")
     else:
         if vt_result.get("too_large"):
             flagged = bool(warn and warn["high"])

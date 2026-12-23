@@ -136,10 +136,12 @@ def test_scanned_file_report_shows_threat_details_and_brand_lure_warning():
         "permalink": "https://www.virustotal.com/gui/file/" + "b" * 64,
     })
     assert "trojan.stealer/lumma" in msg
-    assert "Microsoft: Trojan:Win32/Lumma" in msg
-    assert "RAR archive" in msg
+    assert "ប្រភេទឯកសារ៖" in msg and "RAR archive" in msg
     assert "បើបានបើករួចហើយ" in msg
-    assert '<a href="https://www.virustotal.com/gui/file/' in msg
+    assert "malicious" not in msg
+    assert "រកឃើញដោយ" not in msg
+    assert "SHA-256" not in msg
+    assert "virustotal.com" not in msg
 
     w_brand = filename_warnings("ABA Tower II 017 .rar")
     assert w_brand["high"] is True

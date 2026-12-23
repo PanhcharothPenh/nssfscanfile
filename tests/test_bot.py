@@ -169,7 +169,8 @@ def test_callback_recheck_file_and_report_and_admin_delete(monkeypatch):
 
     async def fake_lookup(digest):
         return {"status": "DANGEROUS", "scanned": True, "filename": "bad.exe",
-                "malicious_count": 12, "suspicious_count": 0, "total_engines": 70, "sha256": digest}
+                "malicious_count": 12, "suspicious_count": 0, "total_engines": 70,
+                "sha256": digest, "permalink": f"https://www.virustotal.com/gui/file/{digest}"}
 
     monkeypatch.setattr(bot.vt_scanner, "lookup_hash", fake_lookup)
     monkeypatch.setattr(bot.vt_scanner, "api_key", "k")
@@ -182,6 +183,10 @@ def test_callback_recheck_file_and_report_and_admin_delete(monkeypatch):
     query.edit_message_text = AsyncMock()
     asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), MagicMock()))
     assert "🔴" in query.edit_message_text.await_args.args[0]
+    markup = query.edit_message_text.await_args.kwargs["reply_markup"]
+    btn_texts = [b.text for row in markup.inline_keyboard for b in row]
+    assert "🔍 មើលលើវេបសាយ" in btn_texts
+    assert not any("🚩" in t for t in btn_texts)
 
     # One-tap report
     query.data = "rpt:TEXT:SAFE"
