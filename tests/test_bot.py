@@ -303,3 +303,67 @@ def test_admin_broadcast_command_and_delivery(monkeypatch, tmp_path):
     assert "ផ្ញើជោគជ័យ៖ <b>2</b>" in summary and "Block Bot៖ 1" in summary
     remaining = {s["chat_id"] for s in database.get_active_subscribers()}
     assert "102" not in remaining and "101" in remaining and "-100999" in remaining
+
+
+def test_scan_sends_status_image_card_and_falls_back_when_long(monkeypatch):
+    monkeypatch.setattr(bot, "alog_scan_event", AsyncMock())
+    monkeypatch.setattr(bot, "aupsert_subscriber", AsyncMock())
+
+    # 1) Dangerous text -> status_dangerous.png + caption
+    upd, msg = make_update("URGENT ABA suspended send OTP https://aba-verify.xyz")
+    msg.reply_photo = AsyncMock()
+    run_handler(upd)
+    msg.reply_photo.assert_awaited_once()
+    assert "status_dangerous.png" in msg.reply_photo.await_args.kwargs["photo"].name
+    assert "🔴" in msg.reply_photo.await_args.kwargs["caption"]
+    msg.reply_text.assert_not_awaited()
+
+    # 2) Long report > 1024 chars -> photo first, full text separately
+    long_urls = " ".join(
+        f"https://very-long-subdomain-testing-caption-limit-{i}-0123456789abcdef.com/verify/login/session/check"
+        for i in range(5)
+    )
+    upd2, msg2 = make_update(f"Check {long_urls}")
+    msg2.reply_photo = AsyncMock()
+    run_handler(upd2)
+    msg2.reply_photo.assert_awaited_once()
+    assert "caption" not in msg2.reply_photo.await_args.kwargs
+    msg2.reply_text.assert_awaited_once()
+
+    # 3) File warning -> status_warning.png and deletes progress message
+    upd3, msg3 = make_update()
+    msg3.document = SimpleNamespace(file_name="ABA Tower II 017 .rar", file_size=60_000_000, file_id="f")
+    msg3.reply_photo = AsyncMock()
+    progress = MagicMock(edit_text=AsyncMock(), delete=AsyncMock())
+    msg3.reply_text = AsyncMock(return_value=progress)
+    bot.rate_limiter = bot.UserRateLimiter(100)
+    asyncio.run(bot.handle_document(upd3, MagicMock()))
+    assert "status_warning.png" in msg3.reply_photo.await_args.kwargs["photo"].name
+    progress.delete.assert_awaited_once()
+
+
+def test_callback_updates_photo_media_on_recheck(monkeypatch):
+    monkeypatch.setattr(bot, "alog_scan_event", AsyncMock())
+    bot.rate_limiter = bot.UserRateLimiter(100)
+    h = "d" * 64
+    tok = bot._encode_sha256_token(h)
+
+    monkeypatch.setattr(
+        bot.vt_scanner, "lookup_hash",
+        AsyncMock(return_value={
+            "status": "SAFE", "scanned": True, "filename": "ok.pdf",
+            "malicious_count": 0, "suspicious_count": 0, "total_engines": 70, "sha256": h,
+        }),
+    )
+    monkeypatch.setattr(bot.vt_scanner, "api_key", "k")
+
+    query = MagicMock()
+    query.data = f"rf:{tok}"
+    query.from_user = SimpleNamespace(id=1, first_name="A", last_name="", username="a")
+    query.message = SimpleNamespace(chat=SimpleNamespace(id=5, type="private"), photo=[SimpleNamespace(file_id="p")])
+    query.answer = AsyncMock()
+    query.edit_message_media = AsyncMock()
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), MagicMock()))
+    query.edit_message_media.assert_awaited_once()
+    media = query.edit_message_media.await_args.kwargs["media"]
+    assert "🟢" in media.caption

@@ -9,7 +9,7 @@ import re
 import secrets
 from typing import Any, Dict, List, Optional
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
@@ -48,6 +48,7 @@ from scan_service import (
     UserRateLimiter,
     format_file_report,
     format_text_report,
+    filename_warnings,
     is_file_flagged,
     pick_worst_vt_report,
     scan_text,
@@ -490,6 +491,104 @@ async def _try_auto_delete(target_msg: Message, chat_id: int, in_group: bool, le
         return False
 
 
+CAPTION_LIMIT = 1024
+STATUS_IMAGES = {
+    "DANGEROUS": "status_dangerous.png",
+    "SUSPICIOUS": "status_suspicious.png",
+    "WARNING": "status_warning.png",
+    "SAFE": "status_safe.png",
+    "UNKNOWN": "status_unknown.png",
+    "ANALYZING": "status_unknown.png",
+}
+
+
+def _status_image_path(status_key: str) -> Optional[str]:
+    fname = STATUS_IMAGES.get(status_key, "status_unknown.png")
+    path = os.path.join(BASE_DIR, "static", "images", fname)
+    return path if os.path.isfile(path) else None
+
+
+def _file_status_key(filename: str, vt_result: Dict[str, Any]) -> str:
+    if not vt_result.get("scanned") and not vt_result.get("hash_lookup") and filename_warnings(filename)["high"]:
+        return "WARNING"
+    return vt_result.get("status", "UNKNOWN")
+
+
+async def _send_scan_result(
+    reply_to: Message,
+    report: str,
+    status_key: str,
+    markup: Optional[InlineKeyboardMarkup] = None,
+    progress: Optional[Message] = None,
+) -> None:
+    """Send scan result as a status card image + caption when supported, falling back to text."""
+    img_path = _status_image_path(status_key)
+    can_photo = bool(img_path and inspect.iscoroutinefunction(getattr(reply_to, "reply_photo", None)))
+    if can_photo:
+        try:
+            with open(img_path, "rb") as f:
+                if len(report) <= CAPTION_LIMIT:
+                    await reply_to.reply_photo(
+                        photo=f, caption=report, parse_mode=HTML, reply_markup=markup,
+                    )
+                else:
+                    await reply_to.reply_photo(photo=f)
+                    await reply_to.reply_text(
+                        report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
+                    )
+            if progress:
+                try:
+                    res = progress.delete()
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
+            return
+        except Exception as e:
+            logger.warning("Failed sending status photo (%s), falling back to text: %s", status_key, e)
+
+    if progress:
+        await progress.edit_text(
+            report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
+        )
+    else:
+        await reply_to.reply_text(
+            report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
+        )
+
+
+async def _edit_scan_result(
+    query,
+    report: str,
+    status_key: str,
+    markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    msg = getattr(query, "message", None)
+    is_photo = bool(msg and isinstance(getattr(msg, "photo", None), (list, tuple)) and msg.photo)
+    if is_photo:
+        img_path = _status_image_path(status_key)
+        if (
+            img_path
+            and len(report) <= CAPTION_LIMIT
+            and inspect.iscoroutinefunction(getattr(query, "edit_message_media", None))
+        ):
+            with open(img_path, "rb") as f:
+                await query.edit_message_media(
+                    media=InputMediaPhoto(media=f, caption=report, parse_mode=HTML),
+                    reply_markup=markup,
+                )
+            return
+        if len(report) <= CAPTION_LIMIT and inspect.iscoroutinefunction(getattr(query, "edit_message_caption", None)):
+            await query.edit_message_caption(caption=report, parse_mode=HTML, reply_markup=markup)
+            return
+        await msg.reply_text(report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup)
+        return
+
+    await query.edit_message_text(
+        report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
+    )
+
+
 async def _hash_lookup(update: Update, digest: str):
     """Look a file hash up on VirusTotal (works for files of any size)."""
     msg = update.message
@@ -504,10 +603,13 @@ async def _hash_lookup(update: Update, digest: str):
         virustotal_details=result, user_name=_user_name(msg),
     )
     in_group = msg.chat.type in GROUP_TYPES
+    fname = result.get("filename", digest)
     markup = _file_reply_markup(result, in_group, getattr(msg, "message_id", None), deleted=False)
-    await msg.reply_text(
-        format_file_report(result.get("filename", digest), result),
-        parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
+    await _send_scan_result(
+        msg,
+        format_file_report(fname, result),
+        _file_status_key(fname, result),
+        markup=markup,
     )
 
 
@@ -564,7 +666,7 @@ async def _scan_photo_message(source_msg: Message, reply_to: Message, context: C
         extracted, ai_report.get("urls_found", []), vt_reports, level, in_group,
         getattr(source_msg, "message_id", None), deleted=False,
     )
-    await reply_to.reply_text(header + report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup)
+    await _send_scan_result(reply_to, header + report, level, markup=markup)
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -658,9 +760,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text, ai_report.get("urls_found", []), vt_reports, level, in_group,
         getattr(target_msg, "message_id", None), deleted=deleted,
     )
-    await msg.reply_text(
-        report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
-    )
+    await _send_scan_result(msg, report, level, markup=markup)
 
 
 async def _scan_document_message(
@@ -720,14 +820,13 @@ async def _scan_document_message(
     markup = _file_reply_markup(
         result, in_group, getattr(doc_msg, "message_id", None), deleted=deleted,
     )
-    if progress:
-        await progress.edit_text(
-            report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
-        )
-    else:
-        await reply_to.reply_text(
-            report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
-        )
+    await _send_scan_result(
+        reply_to,
+        report,
+        _file_status_key(filename, result),
+        markup=markup,
+        progress=progress,
+    )
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -763,26 +862,29 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await query.answer("🔄 កំពុងពិនិត្យលទ្ធផលពី VirusTotal…")
         result = await vt_scanner.lookup_hash(sha256)
-        report = format_file_report(result.get("filename", sha256), result)
+        fname = result.get("filename", sha256)
+        report = format_file_report(fname, result)
         markup = _file_reply_markup(result, in_group, None, deleted=False)
         try:
-            await query.edit_message_text(
-                report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
-            )
+            await _edit_scan_result(query, report, _file_status_key(fname, result), markup=markup)
         except Exception:
             pass
         return
 
     if data.startswith("ru:"):
         cached = _pending_url_rechecks.get(data[3:])
-        if not cached and query.message and getattr(query.message, "text", None):
+        msg_body = (
+            (getattr(query.message, "text", None) or getattr(query.message, "caption", None) or "")
+            if query.message else ""
+        )
+        if not cached and msg_body:
             # Stateless fallback for serverless (e.g. Vercel) when memory cache misses.
             msg_urls = [
-                u for u in extract_urls(query.message.text)
+                u for u in extract_urls(msg_body)
                 if "virustotal.com/gui/" not in u.lower()
             ]
             if msg_urls:
-                cached = {"text": query.message.text, "urls": msg_urls}
+                cached = {"text": msg_body, "urls": msg_urls}
         if not cached:
             await query.answer("ទិន្នន័យផុតកំណត់ហើយ សូមផ្ញើតំណភ្ជាប់ម្តងទៀត។", show_alert=True)
             return
@@ -797,10 +899,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             cached["text"], ai_report.get("urls_found", []), vt_reports, level, in_group, None, deleted=False
         )
         try:
-            await query.edit_message_text(
-                format_text_report(ai_report, vt_reports),
-                parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
-            )
+            await _edit_scan_result(query, format_text_report(ai_report, vt_reports), level, markup=markup)
         except Exception:
             pass
         return
@@ -809,7 +908,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = data.split(":", 2)
         scan_kind = parts[1] if len(parts) > 1 else "UNKNOWN"
         risk_lbl = parts[2] if len(parts) > 2 else "UNKNOWN"
-        snippet = (query.message.text or "")[:180] if query.message else ""
+        snippet = (
+            (getattr(query.message, "text", None) or getattr(query.message, "caption", None) or "")[:180]
+            if query.message else ""
+        )
         uname = ""
         if query.from_user:
             u = query.from_user
@@ -835,10 +937,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.delete_message(chat_id=chat_id, message_id=target_id)
             await query.answer("🗑️ បានលុបសារគ្រោះថ្នាក់ហើយ។")
             if query.message:
-                await query.edit_message_text(
-                    query.message.text_html + "\n\n🗑️ <i>សារដើមត្រូវបានលុបដោយ Admin។</i>",
-                    parse_mode=HTML, disable_web_page_preview=True,
-                )
+                note = "\n\n🗑️ <i>សារដើមត្រូវបានលុបដោយ Admin។</i>"
+                if isinstance(getattr(query.message, "photo", None), (list, tuple)) and query.message.photo:
+                    cap = getattr(query.message, "caption_html", None) or html.escape(
+                        getattr(query.message, "caption", "") or ""
+                    )
+                    await query.edit_message_caption(caption=(cap + note)[:CAPTION_LIMIT], parse_mode=HTML)
+                else:
+                    await query.edit_message_text(
+                        query.message.text_html + note,
+                        parse_mode=HTML, disable_web_page_preview=True,
+                    )
         except Exception as e:
             logger.warning("Admin delete callback failed: %s", e)
             await query.answer("មិនអាចលុបសារបានទេ (ប្រហែលខ្វះសិទ្ធិ Delete Messages)។", show_alert=True)
