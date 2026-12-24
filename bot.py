@@ -14,6 +14,7 @@ from telegram.constants import ChatAction, ParseMode
 from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
+    BusinessConnectionHandler,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -34,11 +35,13 @@ from config import (
 from database import (
     adeactivate_subscriber,
     aget_active_subscribers,
+    aget_business_connection,
     aget_group_settings,
     aget_soc_stats,
     alog_scan_event,
     apurge_old_scans,
     aset_group_settings,
+    aupsert_business_connection,
     aupsert_subscriber,
 )
 from scan_service import (
@@ -268,21 +271,76 @@ def _strip_command(text: str) -> str:
     return re.sub(r"^/scan(@\w+)?\s*", "", text, flags=re.IGNORECASE).strip()
 
 
+def _get_message(update: Update) -> Optional[Message]:
+    return getattr(update, "effective_message", None) or getattr(update, "message", None)
+
+
+def _is_business_message(msg: Optional[Message]) -> bool:
+    bc_id = getattr(msg, "business_connection_id", None)
+    return isinstance(bc_id, str) and bool(bc_id)
+
+
+async def _is_business_owner(msg: Optional[Message]) -> bool:
+    if not _is_business_message(msg) or not getattr(msg, "from_user", None):
+        return False
+    conn = await aget_business_connection(msg.business_connection_id)
+    return bool(conn and str(msg.from_user.id) == conn.get("owner_user_id"))
+
+
 async def _too_fast(update: Update) -> bool:
     user_id = update.effective_user.id if update.effective_user else 0
     if rate_limiter.allow(user_id):
         return False
-    if update.effective_chat and update.effective_chat.type == "private":
-        await update.message.reply_text("⏳ សូមរង់ចាំបន្តិច រួចសាកល្បងម្តងទៀត (ស្កេនញឹកញាប់ពេក)។")
+    msg = _get_message(update)
+    if (
+        msg
+        and update.effective_chat
+        and update.effective_chat.type == "private"
+        and not _is_business_message(msg)
+    ):
+        await msg.reply_text("⏳ សូមរង់ចាំបន្តិច រួចសាកល្បងម្តងទៀត (ស្កេនញឹកញាប់ពេក)។")
     return True
 
 
 async def _track_subscriber(msg: Optional[Message]) -> None:
-    if not msg or not isinstance(getattr(msg, "chat_id", None), int):
+    if not msg or _is_business_message(msg) or not isinstance(getattr(msg, "chat_id", None), int):
         return
     chat = getattr(msg, "chat", None)
     ctype = getattr(chat, "type", "private") or "private"
     await aupsert_subscriber(msg.chat_id, ctype, _user_name(msg))
+
+
+async def handle_business_connection(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle Telegram Business (Secretary Mode) connect/disconnect events."""
+    conn = getattr(update, "business_connection", None)
+    if not conn or not getattr(conn, "id", None):
+        return
+    owner = getattr(conn, "user", None)
+    owner_id = getattr(owner, "id", 0) if owner else 0
+    user_chat_id = getattr(conn, "user_chat_id", 0)
+    is_enabled = bool(getattr(conn, "is_enabled", True))
+
+    await aupsert_business_connection(conn.id, owner_id, user_chat_id, is_enabled)
+    if is_enabled and user_chat_id:
+        uname = ""
+        if owner:
+            uname = f"{owner.first_name or ''} {owner.last_name or ''}".strip()
+            if getattr(owner, "username", None):
+                uname = f"{uname} (@{owner.username})".strip()
+        await aupsert_subscriber(user_chat_id, "private", uname)
+        try:
+            await context.bot.send_message(
+                chat_id=user_chat_id,
+                text=(
+                    "✅ <b>បានភ្ជាប់ Telegram Business (Secretary Mode) រួចរាល់!</b>\n\n"
+                    "Bot នឹងជួយស្កេនសារ តំណភ្ជាប់ និងឯកសារដែលចូលមកក្នុង Chat អាជីវកម្មរបស់អ្នកដោយស្វ័យប្រវត្តិ "
+                    "ហើយនឹងព្រមានតែពេលរកឃើញហានិភ័យ (🔴 គ្រោះថ្នាក់ / 🟡 សង្ស័យ) ប៉ុណ្ណោះ ដើម្បីកុំឱ្យរំខានអតិថិជន។\n\n"
+                    "💡 អ្នកក៏អាចវាយ <code>/scan</code> ក្នុង Chat អាជីវកម្មដើម្បីស្កេនសារដោយផ្ទាល់ផងដែរ។"
+                ),
+                parse_mode=HTML,
+            )
+        except Exception as e:
+            logger.warning("Could not send business connection confirmation: %s", e)
 
 
 # --- commands ------------------------------------------------------------------
@@ -591,8 +649,8 @@ async def _edit_scan_result(
 
 async def _hash_lookup(update: Update, digest: str):
     """Look a file hash up on VirusTotal (works for files of any size)."""
-    msg = update.message
-    if await _too_fast(update):
+    msg = _get_message(update)
+    if not msg or await _too_fast(update):
         return
     result = await vt_scanner.lookup_hash(digest)
     status = result.get("status", "UNKNOWN")
@@ -624,9 +682,16 @@ async def hash_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _hash_lookup(update, arg)
 
 
-async def _scan_photo_message(source_msg: Message, reply_to: Message, context: ContextTypes.DEFAULT_TYPE, in_group: bool):
+async def _scan_photo_message(
+    source_msg: Message,
+    reply_to: Message,
+    context: ContextTypes.DEFAULT_TYPE,
+    in_group: bool,
+    is_business: bool = False,
+):
+    quiet_mode = in_group or is_business
     if not (ai_analyzer.gemini_key or ai_analyzer.openai_key):
-        if not in_group:
+        if not quiet_mode:
             await reply_to.reply_text(
                 "🖼️ <b>មិនអាចអានអក្សរពីរូបភាពដោយស្វ័យប្រវត្តិបានទេ។</b>\n"
                 "សូមចម្លងអត្ថបទ ឬតំណភ្ជាប់ (Link) ពីរូបភាព រួចផ្ញើមកកាន់ Bot ដោយផ្ទាល់។",
@@ -634,7 +699,8 @@ async def _scan_photo_message(source_msg: Message, reply_to: Message, context: C
             )
         return
 
-    await _send_typing(context, reply_to.chat_id)
+    if not quiet_mode:
+        await _send_typing(context, reply_to.chat_id)
     try:
         photo_size = source_msg.photo[-1]
         tg_file = await context.bot.get_file(photo_size.file_id)
@@ -645,9 +711,10 @@ async def _scan_photo_message(source_msg: Message, reply_to: Message, context: C
         extracted = None
 
     if not extracted:
-        await reply_to.reply_text(
-            "🖼️ រកមិនឃើញអក្សរ ឬតំណភ្ជាប់ច្បាស់លាស់នៅក្នុងរូបភាពនេះទេ។ សូមសាកល្បងផ្ញើអត្ថបទ ឬតំណភ្ជាប់ដោយផ្ទាល់។"
-        )
+        if not quiet_mode:
+            await reply_to.reply_text(
+                "🖼️ រកមិនឃើញអក្សរ ឬតំណភ្ជាប់ច្បាស់លាស់នៅក្នុងរូបភាពនេះទេ។ សូមសាកល្បងផ្ញើអត្ថបទ ឬតំណភ្ជាប់ដោយផ្ទាល់។"
+            )
         return
 
     ai_report, vt_reports, level = await scan_text(ai_analyzer, vt_scanner, extracted)
@@ -659,6 +726,8 @@ async def _scan_photo_message(source_msg: Message, reply_to: Message, context: C
         risk_score=ai_report["risk_score"], threat_details=ai_report,
         virustotal_details=pick_worst_vt_report(vt_reports), user_name=_user_name(reply_to),
     )
+    if is_business and level not in ("DANGEROUS", "SUSPICIOUS"):
+        return
     report = format_text_report(ai_report, vt_reports)
     preview = html.escape(extracted[:180]) + ("…" if len(extracted) > 180 else "")
     header = f"🖼️ <b>អត្ថបទពីរូបភាព៖</b> <i>{preview}</i>\n\n"
@@ -671,29 +740,36 @@ async def _scan_photo_message(source_msg: Message, reply_to: Message, context: C
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle photos sent without captions."""
-    msg = update.message
+    msg = _get_message(update)
     if not msg or not getattr(msg, "photo", None):
         return
     await _track_subscriber(msg)
     if msg.chat.type in GROUP_TYPES:
         return
+    is_business = _is_business_message(msg)
+    if is_business and await _is_business_owner(msg):
+        return
     if await _too_fast(update):
         return
-    await _scan_photo_message(msg, msg, context, in_group=False)
+    await _scan_photo_message(msg, msg, context, in_group=False, is_business=is_business)
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Text, captions and /scan (including replying /scan to another message)."""
-    msg = update.message
+    msg = _get_message(update)
     if not msg:
         return
     await _track_subscriber(msg)
     raw = msg.text or msg.caption or ""
     is_command = raw.lower().startswith("/scan")
+    is_business = _is_business_message(msg)
+    if is_business and not is_command and await _is_business_owner(msg):
+        return
     text = _strip_command(raw) if is_command else raw
     extra_urls = _message_urls(msg)
     chat_type = msg.chat.type
     in_group = chat_type in GROUP_TYPES
+    quiet_mode = in_group or is_business
 
     target_msg = msg
     if is_command and not text and not extra_urls:
@@ -703,11 +779,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             doc = getattr(reply, "document", None)
             if doc and isinstance(getattr(doc, "file_id", None), str):
-                await _scan_document_message(reply, msg, context, in_group=in_group, force_reply=True)
+                await _scan_document_message(
+                    reply, msg, context, in_group=in_group, force_reply=True, is_business=is_business,
+                )
                 return
             reply_photo = getattr(reply, "photo", None)
             if isinstance(reply_photo, (list, tuple)) and reply_photo and not (reply.text or reply.caption):
-                await _scan_photo_message(reply, msg, context, in_group=in_group)
+                await _scan_photo_message(reply, msg, context, in_group=in_group, is_business=is_business)
                 return
             target_msg = reply
             text = reply.text or reply.caption or ""
@@ -734,7 +812,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await _too_fast(update):
         return
 
-    await _send_typing(context, msg.chat_id)
+    if not quiet_mode:
+        await _send_typing(context, msg.chat_id)
     ai_report, vt_reports, level = await scan_text(ai_analyzer, vt_scanner, text, extra_urls)
 
     sender_id = target_msg.from_user.id if target_msg.from_user else 0
@@ -746,8 +825,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_name=_user_name(target_msg),
     )
 
-    # Groups: stay quiet unless something is wrong (or someone used /scan).
-    if in_group and not is_command and level not in ("DANGEROUS", "SUSPICIOUS"):
+    # Groups & Telegram Business chats: stay quiet unless something is wrong (or someone used /scan).
+    if quiet_mode and not is_command and level not in ("DANGEROUS", "SUSPICIOUS"):
         return
 
     deleted = await _try_auto_delete(target_msg, msg.chat_id, in_group, level)
@@ -769,15 +848,17 @@ async def _scan_document_message(
     context: ContextTypes.DEFAULT_TYPE,
     in_group: bool,
     force_reply: bool = False,
+    is_business: bool = False,
 ):
     doc = doc_msg.document
     filename = doc.file_name or "unknown_file"
     size = doc.file_size or 0
     ext = os.path.splitext(filename)[1].lower()
     size_mb = round(size / (1024 * 1024), 2)
+    quiet_mode = in_group or is_business
 
     progress = None
-    if not in_group or force_reply:
+    if not quiet_mode or force_reply:
         progress = await reply_to.reply_text(
             f"🔍 កំពុងស្កេនឯកសារ៖ <code>{html.escape(filename)}</code> ({size_mb} MB)…", parse_mode=HTML
         )
@@ -807,8 +888,8 @@ async def _scan_document_message(
         virustotal_details=result, user_name=_user_name(doc_msg),
     )
 
-    # In groups only speak up for dangerous, suspicious, or flagged risky files (unless /scan reply).
-    if in_group and not force_reply and not is_file_flagged(filename, result):
+    # In groups & Business chats only speak up for dangerous, suspicious, or flagged risky files (unless /scan reply).
+    if quiet_mode and not force_reply and not is_file_flagged(filename, result):
         return
 
     deleted = await _try_auto_delete(doc_msg, reply_to.chat_id, in_group, status)
@@ -830,14 +911,18 @@ async def _scan_document_message(
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
+    msg = _get_message(update)
     if not msg or not msg.document:
         return
     await _track_subscriber(msg)
+    is_business = _is_business_message(msg)
+    if is_business and await _is_business_owner(msg):
+        return
     if await _too_fast(update):
         return
     await _scan_document_message(
-        msg, msg, context, in_group=(msg.chat.type in GROUP_TYPES), force_reply=False,
+        msg, msg, context, in_group=(msg.chat.type in GROUP_TYPES),
+        force_reply=False, is_business=is_business,
     )
 
 
@@ -1042,6 +1127,7 @@ async def post_init(app: Application):
 
 
 def register_handlers(app: Application) -> Application:
+    app.add_handler(BusinessConnectionHandler(handle_business_connection))
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("privacy", privacy_command))
@@ -1074,7 +1160,7 @@ def main():
         logger.warning("TELEGRAM_BOT_TOKEN is not configured. Bot disabled.")
         return
     logger.info("Telegram Security Bot is starting (polling)...")
-    build_application().run_polling(drop_pending_updates=True)
+    build_application().run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

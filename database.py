@@ -93,6 +93,17 @@ def init_db() -> None:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS business_connections (
+                    connection_id TEXT PRIMARY KEY,
+                    owner_user_id TEXT NOT NULL,
+                    user_chat_id TEXT DEFAULT '',
+                    is_enabled INTEGER DEFAULT 1,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
             conn.commit()
             conn.close()
             _initialized = True
@@ -477,6 +488,99 @@ async def adeactivate_subscriber(chat_id) -> None:
 
 async def aget_active_subscribers() -> List[Dict[str, str]]:
     return await asyncio.to_thread(get_active_subscribers)
+
+
+def upsert_business_connection(
+    connection_id: str, owner_user_id, user_chat_id, is_enabled: bool = True
+) -> None:
+    cid = str(connection_id or "")
+    if not cid:
+        return
+    oid = str(owner_user_id or "")
+    ucid = str(user_chat_id or "")
+    if supabase_client:
+        try:
+            supabase_client.table("business_connections").upsert({
+                "connection_id": cid,
+                "owner_user_id": oid,
+                "user_chat_id": ucid,
+                "is_enabled": bool(is_enabled),
+            }).execute()
+            return
+        except Exception as e:
+            logger.debug("Supabase business_connections upsert fallback to SQLite: %s", e)
+    try:
+        init_db()
+        conn = _connect()
+        conn.execute(
+            """
+            INSERT INTO business_connections (connection_id, owner_user_id, user_chat_id, is_enabled, updated_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(connection_id) DO UPDATE SET
+                owner_user_id = excluded.owner_user_id,
+                user_chat_id = excluded.user_chat_id,
+                is_enabled = excluded.is_enabled,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (cid, oid, ucid, int(bool(is_enabled))),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.warning("SQLite upsert_business_connection error: %s", e)
+
+
+def get_business_connection(connection_id: str) -> Dict[str, Any]:
+    cid = str(connection_id or "")
+    if not cid:
+        return {}
+    if supabase_client:
+        try:
+            resp = (
+                supabase_client.table("business_connections")
+                .select("*")
+                .eq("connection_id", cid)
+                .limit(1)
+                .execute()
+            )
+            if resp.data:
+                r = resp.data[0]
+                return {
+                    "connection_id": cid,
+                    "owner_user_id": str(r.get("owner_user_id") or ""),
+                    "user_chat_id": str(r.get("user_chat_id") or ""),
+                    "is_enabled": bool(r.get("is_enabled", True)),
+                }
+        except Exception as e:
+            logger.debug("Supabase get_business_connection fallback to SQLite: %s", e)
+    try:
+        init_db()
+        conn = _connect()
+        row = conn.execute(
+            "SELECT owner_user_id, user_chat_id, is_enabled FROM business_connections WHERE connection_id = ?",
+            (cid,),
+        ).fetchone()
+        conn.close()
+        if row:
+            return {
+                "connection_id": cid,
+                "owner_user_id": str(row["owner_user_id"] or ""),
+                "user_chat_id": str(row["user_chat_id"] or ""),
+                "is_enabled": bool(row["is_enabled"]),
+            }
+    except Exception as e:
+        logger.warning("SQLite get_business_connection error: %s", e)
+    return {}
+
+
+async def aupsert_business_connection(
+    connection_id: str, owner_user_id, user_chat_id, is_enabled: bool = True
+) -> None:
+    await asyncio.to_thread(upsert_business_connection, connection_id, owner_user_id, user_chat_id, is_enabled)
+
+
+async def aget_business_connection(connection_id: str) -> Dict[str, Any]:
+    return await asyncio.to_thread(get_business_connection, connection_id)
 
 
 try:

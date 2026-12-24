@@ -241,8 +241,12 @@ async def api_set_webhook(url: Optional[str] = None):
     target = url or (f"{PUBLIC_BASE_URL}/api/webhook" if PUBLIC_BASE_URL else "")
     if not target.startswith("https://"):
         raise HTTPException(status_code=400, detail="Provide an https url or set PUBLIC_BASE_URL")
+    from telegram import Update
+
     await tg_app.initialize()
-    ok = await tg_app.bot.set_webhook(url=target, secret_token=WEBHOOK_SECRET)
+    ok = await tg_app.bot.set_webhook(
+        url=target, secret_token=WEBHOOK_SECRET, allowed_updates=Update.ALL_TYPES
+    )
     return {"status": "success" if ok else "failed", "webhook_url": target}
 
 

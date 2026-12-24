@@ -367,3 +367,74 @@ def test_callback_updates_photo_media_on_recheck(monkeypatch):
     query.edit_message_media.assert_awaited_once()
     media = query.edit_message_media.await_args.kwargs["media"]
     assert "🟢" in media.caption
+
+
+def test_telegram_business_secretary_mode(monkeypatch, tmp_path):
+    import importlib
+
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "biz.db"))
+    import config, database
+    importlib.reload(config)
+    importlib.reload(database)
+    importlib.reload(bot)
+
+    monkeypatch.setattr(bot, "alog_scan_event", AsyncMock())
+    bot.rate_limiter = bot.UserRateLimiter(100)
+
+    # 1) Business connection event records owner & sends confirmation
+    conn = SimpleNamespace(
+        id="bc-123",
+        user=SimpleNamespace(id=500, first_name="Owner", last_name="", username="owner"),
+        user_chat_id=500,
+        is_enabled=True,
+    )
+    ctx = MagicMock()
+    ctx.bot.send_message = AsyncMock()
+    asyncio.run(bot.handle_business_connection(SimpleNamespace(business_connection=conn), ctx))
+    ctx.bot.send_message.assert_awaited_once()
+    assert database.get_business_connection("bc-123")["owner_user_id"] == "500"
+
+    # 2) Customer safe message -> stays silent
+    upd_safe, msg_safe = make_update("Hello, is this available?", user_id=999)
+    msg_safe.business_connection_id = "bc-123"
+    upd_safe = SimpleNamespace(
+        message=None, effective_message=msg_safe,
+        effective_user=msg_safe.from_user, effective_chat=msg_safe.chat,
+    )
+    asyncio.run(bot.handle_message(upd_safe, MagicMock()))
+    msg_safe.reply_text.assert_not_awaited()
+
+    # 3) Owner outgoing scam-looking reply -> skipped (unless /scan)
+    upd_owner, msg_owner = make_update("URGENT ABA suspended OTP https://aba-verify.xyz", user_id=500)
+    msg_owner.business_connection_id = "bc-123"
+    upd_owner = SimpleNamespace(
+        message=None, effective_message=msg_owner,
+        effective_user=msg_owner.from_user, effective_chat=msg_owner.chat,
+    )
+    asyncio.run(bot.handle_message(upd_owner, MagicMock()))
+    msg_owner.reply_text.assert_not_awaited()
+
+    # 4) Customer dangerous scam message -> warns in business chat
+    upd_scam, msg_scam = make_update("URGENT ABA suspended send OTP https://aba-verify.xyz", user_id=999)
+    msg_scam.business_connection_id = "bc-123"
+    msg_scam.reply_photo = AsyncMock()
+    upd_scam = SimpleNamespace(
+        message=None, effective_message=msg_scam,
+        effective_user=msg_scam.from_user, effective_chat=msg_scam.chat,
+    )
+    asyncio.run(bot.handle_message(upd_scam, MagicMock()))
+    msg_scam.reply_photo.assert_awaited_once()
+    assert "🔴" in msg_scam.reply_photo.await_args.kwargs["caption"]
+
+    # 5) Customer disguised dangerous file -> warns without sending progress text
+    upd_doc, msg_doc = make_update(user_id=999)
+    msg_doc.business_connection_id = "bc-123"
+    msg_doc.document = SimpleNamespace(file_name="invoice.pdf.rar", file_size=60_000_000, file_id="f")
+    msg_doc.reply_photo = AsyncMock()
+    upd_doc = SimpleNamespace(
+        message=None, effective_message=msg_doc,
+        effective_user=msg_doc.from_user, effective_chat=msg_doc.chat,
+    )
+    asyncio.run(bot.handle_document(upd_doc, MagicMock()))
+    msg_doc.reply_text.assert_not_awaited()
+    msg_doc.reply_photo.assert_awaited_once()
