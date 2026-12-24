@@ -640,11 +640,13 @@ async def _send_scan_result(
                 if len(report) <= CAPTION_LIMIT:
                     await reply_to.reply_photo(
                         photo=f, caption=report, parse_mode=HTML, reply_markup=markup,
+                        allow_sending_without_reply=True,
                     )
                 else:
-                    await reply_to.reply_photo(photo=f)
+                    await reply_to.reply_photo(photo=f, allow_sending_without_reply=True)
                     await reply_to.reply_text(
-                        report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
+                        report, parse_mode=HTML, disable_web_page_preview=True,
+                        reply_markup=markup, allow_sending_without_reply=True,
                     )
             if progress:
                 try:
@@ -661,10 +663,34 @@ async def _send_scan_result(
         await progress.edit_text(
             report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
         )
-    else:
+        return
+
+    try:
         await reply_to.reply_text(
-            report, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup,
+            report, parse_mode=HTML, disable_web_page_preview=True,
+            reply_markup=markup, allow_sending_without_reply=True,
         )
+    except Exception as e:
+        logger.warning("reply_text failed in chat %s, trying direct send_message: %s", getattr(reply_to, "chat_id", None), e)
+        bot_fn = getattr(reply_to, "get_bot", None)
+        tg_bot = bot_fn() if callable(bot_fn) else None
+        if tg_bot and inspect.iscoroutinefunction(getattr(tg_bot, "send_message", None)):
+            kwargs: Dict[str, Any] = {
+                "chat_id": reply_to.chat_id,
+                "text": report,
+                "parse_mode": HTML,
+                "disable_web_page_preview": True,
+                "reply_markup": markup,
+            }
+            thread_id = getattr(reply_to, "message_thread_id", None)
+            if isinstance(thread_id, int):
+                kwargs["message_thread_id"] = thread_id
+            bc_id = getattr(reply_to, "business_connection_id", None)
+            if isinstance(bc_id, str) and bc_id:
+                kwargs["business_connection_id"] = bc_id
+            await tg_bot.send_message(**kwargs)
+        else:
+            raise
 
 
 async def _edit_scan_result(

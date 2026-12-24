@@ -463,3 +463,20 @@ def test_start_and_automation_guide_buttons(monkeypatch):
     query.data = "guide:home"
     asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), ctx))
     assert "NSSF Security Scan" in query.edit_message_text.await_args.args[0]
+
+
+def test_send_scan_result_falls_back_to_direct_send_when_reply_fails():
+    from telegram.error import BadRequest
+
+    upd, msg = make_update("test", chat_type="supergroup")
+    msg.message_thread_id = 7
+    msg.business_connection_id = None
+    msg.reply_photo = AsyncMock(side_effect=BadRequest("Not enough rights to send photos"))
+    msg.reply_text = AsyncMock(side_effect=BadRequest("Message to be replied not found"))
+    fake_bot = SimpleNamespace(send_message=AsyncMock())
+    msg.get_bot = lambda: fake_bot
+
+    asyncio.run(bot._send_scan_result(msg, "danger alert", "DANGEROUS"))
+    fake_bot.send_message.assert_awaited_once()
+    kw = fake_bot.send_message.await_args.kwargs
+    assert kw["chat_id"] == 5 and kw["message_thread_id"] == 7 and kw["text"] == "danger alert"

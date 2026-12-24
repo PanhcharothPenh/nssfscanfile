@@ -116,7 +116,9 @@ def make_summary(scan_type: str, text: str, threat_details: Dict[str, Any]) -> s
     """Return what gets stored for the input. By default message text is NOT
     stored, only a short hash, its length and any link hostnames."""
     text = text or ""
-    if scan_type == "FILE" or STORE_MESSAGE_TEXT:
+    if scan_type == "FILE":
+        return text[:500]
+    if STORE_MESSAGE_TEXT:
         return text[:200]
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
     hosts = []

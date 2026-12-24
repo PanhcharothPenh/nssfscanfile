@@ -106,7 +106,7 @@ async function fetchUsers() {
                 <td><span class="chip" style="font-size: 0.75rem; color: var(--accent-purple);">${escapeHtml(u.ip_address || 'Cloud IP')}</span></td>
                 <td><span class="chip" style="font-size: 0.75rem;">${escapeHtml(u.chat_type)}</span></td>
                 <td><strong>${u.scan_count} Scans</strong></td>
-                <td style="font-size: 0.8rem; color: var(--text-muted);">${escapeHtml(u.last_active)}</td>
+                <td style="font-size: 0.8rem; color: var(--text-muted);">${escapeHtml(formatCambodiaTime(u.last_active))}</td>
             </tr>
         `).join("");
     } catch (e) {
@@ -130,9 +130,9 @@ async function fetchLogs() {
                 <td>#${log.id}</td>
                 <td><code style="color: var(--accent-blue); font-size: 0.85rem;">${escapeHtml(log.sender_id || 'web_user')}</code></td>
                 <td><span class="chip" style="font-size: 0.75rem; color: var(--accent-purple);">${escapeHtml(log.ip_address || 'Cloud IP')}</span></td>
-                <td style="font-size: 0.8rem; color: var(--text-muted);">${escapeHtml(log.timestamp)}</td>
+                <td style="font-size: 0.8rem; color: var(--text-muted); white-space: nowrap;">${escapeHtml(formatCambodiaTime(log.timestamp))}</td>
                 <td><span class="chip" style="font-size: 0.75rem;">${escapeHtml(log.scan_type)}</span></td>
-                <td style="max-width: 250px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(log.input_summary)}</td>
+                <td style="min-width: 260px; max-width: 460px; white-space: normal; word-break: break-word; line-height: 1.4;">${escapeHtml(log.input_summary)}</td>
                 <td><span class="badge ${escapeHtml(log.risk_level)}">${escapeHtml(log.risk_level)}</span></td>
                 <td><strong>${log.risk_score}/100</strong></td>
             </tr>
@@ -295,6 +295,31 @@ function renderFileReport(data) {
             </div>
         </div>
     `;
+}
+
+function formatCambodiaTime(raw) {
+    if (!raw) return "";
+    const str = String(raw).trim();
+    const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(str)
+        ? str.replace(" ", "T") + "Z"
+        : str;
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return str;
+    try {
+        return new Intl.DateTimeFormat("sv-SE", {
+            timeZone: "Asia/Phnom_Penh",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+            hour12: false,
+        }).format(d);
+    } catch (_) {
+        const kh = new Date(d.getTime() + 7 * 3600 * 1000);
+        return kh.toISOString().slice(0, 19).replace("T", " ");
+    }
 }
 
 function escapeHtml(str) {
