@@ -78,10 +78,12 @@ WELCOME = (
     "✨ <b>លក្ខណៈពិសេស៖</b>\n"
     "1️⃣ <b>វិភាគខ្លឹមសារសារ &amp; រូបភាព៖</b> ស្គាល់ភាសាគំរាមកំហែង ការក្លែងបន្លំធនាគារ ប.ស.ស. និងការបង្ខំឱ្យផ្ទេរប្រាក់\n"
     "2️⃣ <b>ស្កេនតំណភ្ជាប់ &amp; ឯកសារ៖</b> ពន្លាតំណភ្ជាប់បង្រួម (bit.ly…) និងស្កេនតាម VirusTotal (.apk, .exe, .zip, .7z, .pdf …)\n"
-    "3️⃣ <b>ការពារ Group Chat៖</b> ទាញ Bot ចូល Group ដើម្បីព្រមានសមាជិក និងប្រើ /protect សម្រាប់លុបសារគ្រោះថ្នាក់ស្វ័យប្រវត្តិ\n\n"
+    "3️⃣ <b>ការពារ Group Chat៖</b> ទាញ Bot ចូល Group ដើម្បីព្រមានសមាជិក និងប្រើ /protect សម្រាប់លុបសារគ្រោះថ្នាក់ស្វ័យប្រវត្តិ\n"
+    "4️⃣ <b>ការពារ Chat ផ្ទាល់ខ្លួន៖</b> ភ្ជាប់ជា Chat Automation (Secretary Mode) ក្នុង Telegram Business\n\n"
     "🔍 <b>ពាក្យបញ្ជា៖</b>\n"
     "/scan &lt;អត្ថបទ/តំណភ្ជាប់ ឬ Reply&gt; - ស្កេនដោយផ្ទាល់\n"
     "/hash &lt;SHA-256&gt; - ពិនិត្យឯកសារធំតាម hash\n"
+    "/automation - របៀបភ្ជាប់ Chat Automation\n"
     "/protect - កំណត់ការការពារក្នុង Group (Admin)\n"
     "/report &lt;ពណ៌នា&gt; - រាយការណ៍លទ្ធផលខុស\n"
     "/privacy - ឯកជនភាព\n"
@@ -343,6 +345,38 @@ async def handle_business_connection(update: Update, context: ContextTypes.DEFAU
             logger.warning("Could not send business connection confirmation: %s", e)
 
 
+def _bot_username(context: ContextTypes.DEFAULT_TYPE) -> str:
+    uname = getattr(getattr(context, "bot", None), "username", None)
+    return uname if isinstance(uname, str) and uname else "nssfscanfile_bot"
+
+
+def _welcome_markup(bot_username: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🤖 របៀបភ្ជាប់ Chat Automation (Personal Chat)", callback_data="guide:biz")],
+        [InlineKeyboardButton("➕ ទាញ Bot ចូល Group", url=f"https://t.me/{bot_username}?startgroup=true")],
+    ])
+
+
+def _business_guide_text(bot_username: str) -> str:
+    uname = html.escape(bot_username)
+    return (
+        "🤖 <b>មគ្គុទ្ទេសក៍ភ្ជាប់ Bot ជា Chat Automation (Personal Chat)</b>\n\n"
+        f"ភ្ជាប់ <code>@{uname}</code> ទៅគណនី Telegram ផ្ទាល់ខ្លួនរបស់អ្នក "
+        "ដើម្បីឱ្យ Bot ជួយស្កេនសារ តំណភ្ជាប់ និងឯកសារគ្រោះថ្នាក់ដោយស្វ័យប្រវត្តិ៖\n\n"
+        "1️⃣ បើក <b>Telegram</b> ➔ ចូលទៅ <b>Settings (ការកំណត់)</b>\n"
+        "2️⃣ ចុច <b>Telegram Business</b> <i>(តម្រូវឱ្យមាន Telegram Premium)</i>\n"
+        "3️⃣ ចុច <b>Chat Automation</b> (ឬ <b>Chatbot</b>)\n"
+        f"4️⃣ វាយស្វែងរក <code>@{uname}</code> រួចជ្រើសរើស\n"
+        "5️⃣ បើកសិទ្ធិ <b>Read Messages</b> និង <b>Reply to Messages</b>\n"
+        "6️⃣ ជ្រើសរើស <b>All Private Chats</b> (ឬជ្រើស Chat ដែលចង់ការពារ) រួចចុច <b>Done / Save</b>។\n\n"
+        "✨ <b>របៀបដំណើរការ៖</b>\n"
+        "• ពេលសារ ឬឯកសារ <b>មានសុវត្ថិភាព</b> ➔ Bot <b>ស្ងាត់</b> (មិនរំខានការជជែកទេ)។\n"
+        "• ពេលរកឃើញ <b>គ្រោះថ្នាក់ / សង្ស័យ</b> ➔ Bot នឹងព្រមានភ្លាមៗក្នុង Chat នោះ។\n"
+        "• សារដែលអ្នកផ្ញើចេញខ្លួនឯង ➔ Bot មិនរំខានឡើយ។\n\n"
+        f"---\n{FOOTER}"
+    )
+
+
 # --- commands ------------------------------------------------------------------
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _track_subscriber(update.message)
@@ -355,11 +389,29 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 logger.warning("Could not send banner: %s", e)
             break
-    await update.message.reply_text(WELCOME, parse_mode=HTML)
+    await update.message.reply_text(
+        WELCOME, parse_mode=HTML, reply_markup=_welcome_markup(_bot_username(context))
+    )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(HELP, parse_mode=HTML)
+    await update.message.reply_text(
+        HELP, parse_mode=HTML, reply_markup=_welcome_markup(_bot_username(context))
+    )
+
+
+async def automation_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show step-by-step guide to connect the bot in Telegram Business Chat Automation."""
+    msg = _get_message(update)
+    if not msg:
+        return
+    await msg.reply_text(
+        _business_guide_text(_bot_username(context)),
+        parse_mode=HTML,
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("⬅️ ត្រឡប់ទៅម៉ឺនុយដើម", callback_data="guide:home")]
+        ]),
+    )
 
 
 async def privacy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1096,6 +1148,32 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
 
+    if data == "guide:biz":
+        await query.answer()
+        try:
+            await query.edit_message_text(
+                _business_guide_text(_bot_username(context)),
+                parse_mode=HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("⬅️ ត្រឡប់ទៅម៉ឺនុយដើម", callback_data="guide:home")]
+                ]),
+            )
+        except Exception:
+            pass
+        return
+
+    if data == "guide:home":
+        await query.answer()
+        try:
+            await query.edit_message_text(
+                WELCOME,
+                parse_mode=HTML,
+                reply_markup=_welcome_markup(_bot_username(context)),
+            )
+        except Exception:
+            pass
+        return
+
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Unhandled error while processing update: %s", context.error, exc_info=context.error)
@@ -1115,6 +1193,7 @@ async def post_init(app: Application):
         await app.bot.set_my_commands([
             BotCommand("scan", "🔍 ស្កេនសារ ឬតំណភ្ជាប់សង្ស័យ"),
             BotCommand("hash", "🔑 ពិនិត្យឯកសារធំតាម hash"),
+            BotCommand("automation", "🤖 របៀបភ្ជាប់ Chat Automation"),
             BotCommand("protect", "🛡️ ការពារ Group (Admin)"),
             BotCommand("report", "📝 រាយការណ៍លទ្ធផលខុស"),
             BotCommand("privacy", "🔒 ឯកជនភាព"),
@@ -1130,6 +1209,7 @@ def register_handlers(app: Application) -> Application:
     app.add_handler(BusinessConnectionHandler(handle_business_connection))
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("automation", automation_command))
     app.add_handler(CommandHandler("privacy", privacy_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("protect", protect_command))

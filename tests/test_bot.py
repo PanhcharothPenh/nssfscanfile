@@ -438,3 +438,28 @@ def test_telegram_business_secretary_mode(monkeypatch, tmp_path):
     asyncio.run(bot.handle_document(upd_doc, MagicMock()))
     msg_doc.reply_text.assert_not_awaited()
     msg_doc.reply_photo.assert_awaited_once()
+
+
+def test_start_and_automation_guide_buttons(monkeypatch):
+    monkeypatch.setattr(bot, "aupsert_subscriber", AsyncMock())
+    upd, msg = make_update("/start")
+    msg.reply_photo = AsyncMock()
+    ctx = MagicMock()
+    ctx.bot.username = "nssfscanfile_bot"
+    asyncio.run(bot.start_command(upd, ctx))
+    markup = msg.reply_text.await_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][0].callback_data == "guide:biz"
+
+    query = MagicMock()
+    query.data = "guide:biz"
+    query.from_user = SimpleNamespace(id=1, first_name="A", last_name="", username="a")
+    query.message = SimpleNamespace(chat=SimpleNamespace(id=5, type="private"))
+    query.answer = AsyncMock()
+    query.edit_message_text = AsyncMock()
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), ctx))
+    guide_txt = query.edit_message_text.await_args.args[0]
+    assert "Chat Automation" in guide_txt and "@nssfscanfile_bot" in guide_txt
+
+    query.data = "guide:home"
+    asyncio.run(bot.handle_callback(SimpleNamespace(callback_query=query), ctx))
+    assert "NSSF Security Scan" in query.edit_message_text.await_args.args[0]
